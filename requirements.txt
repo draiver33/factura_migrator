@@ -1,0 +1,8 @@
+sqlalchemy>=2.0
+pandas
+mysql-connector-python
+psycopg2-binary
+python-dotenv
+typer[all]
+rich
+tqdm

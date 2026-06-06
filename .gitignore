@@ -1,0 +1,29 @@
+# Virtual Environment
+venv/
+.venv/
+env/
+
+# Sensitive Configuration
+.env
+
+# Logs and Temporaries
+logs/
+$null
+0
+*.log
+
+# Python Cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Build and Dist
+build/
+dist/
+*.egg-info/
+output/
+
+# IDE files
+.vscode/
+.idea/
