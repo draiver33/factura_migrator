@@ -2,7 +2,7 @@
 
 
 a = Analysis(
-    ['src/extractors/facturas.py'],
+    ['main.py'],
     pathex=[],
     binaries=[],
     datas=[('.env', '.')],

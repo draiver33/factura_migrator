@@ -27,3 +27,6 @@ output/
 # IDE files
 .vscode/
 .idea/
+
+# Scratch files
+scratch/

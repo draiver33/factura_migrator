@@ -13,6 +13,7 @@ class Settings:
         "host": os.getenv("SOURCE_HOST"),
         "port": int(os.getenv("SOURCE_PORT", 3306)),
         "database": os.getenv("SOURCE_DB"),
+        "charset": os.getenv("SOURCE_CHARSET", "utf8"),
     }
 
     TARGET_DB = {
@@ -21,10 +22,14 @@ class Settings:
         "host": os.getenv("TARGET_HOST"),
         "port": int(os.getenv("TARGET_PORT", 3306)),
         "database": os.getenv("TARGET_DB"),
+        "charset": os.getenv("TARGET_CHARSET", "utf8"),
     }
 
     COMPANY_SHORT_NAME = os.getenv("COMPANY_SHORT_NAME", "Empresa")
     COMPANY_FULL_NAME = os.getenv("COMPANY_FULL_NAME", "Empresa S.A.")
     COMPANY_RIF = os.getenv("COMPANY_RIF", "J-00000000-0")
+
+    SISTEMA_ORIGEN = os.getenv("SISTEMA_ORIGEN", "PSKLOUD")
+    SISTEMA_DESTINO = os.getenv("SISTEMA_DESTINO", "Adaptapro")
 
 settings = Settings()
