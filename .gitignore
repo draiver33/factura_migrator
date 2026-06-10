@@ -5,6 +5,11 @@ env/
 
 # Sensitive Configuration
 .env
+.env*
+
+# Executables and archives
+*.exe
+*.rar
 
 # Logs and Temporaries
 logs/

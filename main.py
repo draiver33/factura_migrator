@@ -4,6 +4,7 @@ from src.utils.validator import validar_tablas_destino
 from src.extractors.ps_to_ad import migrar_facturas as ps_to_ad_migrar
 from src.extractors.ad_to_ps import migrar_facturas as ad_to_ps_migrar
 from rich.console import Console
+from rich.prompt import Prompt
 from sqlalchemy import text
 
 console = Console()
@@ -48,7 +49,31 @@ def run_migration():
 
     # 4. Derivar al motor de migración correspondiente
     if origen.strip().upper() == "PSKLOUD" and destino.strip().upper() == "ADAPTAPRO":
-        ps_to_ad_migrar()
+        while True:
+            console.print("\n[bold yellow]=== Menú de Migración (PSKLOUD a AdaptaPro) ===[/]")
+            if settings.MigMaeDes:
+                console.print("  [bold green]1-[/] Migrar desde Adaptapro Maestros")
+            else:
+                console.print("  [dim]1- Migrar desde Adaptapro Maestros (Deshabilitado en .env)[/]")
+            console.print("  [bold green]2-[/] Migrar Facturas")
+            console.print("  [bold red]3-[/] Salir")
+            
+            opcion = Prompt.ask("\nSeleccione una opción", choices=["1", "2", "3"], default="2")
+            
+            if opcion == "1":
+                if not settings.MigMaeDes:
+                    console.print("[bold red]Opción deshabilitada. Defina MigMaeDes=true en el archivo .env para habilitarla.[/]")
+                    continue
+                
+                # Migrar maestros desde destino (AdaptaPro) a origen (PSKLOUD)
+                from src.extractors.ps_to_ad import migrar_maestros_desde_adaptapro
+                migrar_maestros_desde_adaptapro(source_engine, target_engine)
+            elif opcion == "2":
+                ps_to_ad_migrar()
+                break
+            elif opcion == "3":
+                console.print("[yellow]Saliendo del migrador...[/]")
+                break
     elif origen.strip().upper() == "ADAPTAPRO" and destino.strip().upper() == "PSKLOUD":
         ad_to_ps_migrar()
     else:

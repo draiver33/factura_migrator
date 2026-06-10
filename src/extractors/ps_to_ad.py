@@ -521,6 +521,13 @@ def migrar_facturas():
     fecha_desde_str = normalizar_fecha(fecha_desde_str)
     fecha_hasta_str = normalizar_fecha(fecha_hasta_str)
 
+    doc_num_opt = None
+    if settings.TEST_SINGLE_DOC:
+        doc_input = Prompt.ask("Documento a migrar (opcional, sin ceros)", default="")
+        if doc_input.strip():
+            doc_num_opt = doc_input.strip().lstrip('0')
+
+
     console.print(f"[bold green][MIGRANDO] Migrando desde {fecha_desde_str} hasta {fecha_hasta_str}[/]")
     escribir_log(f"Iniciando proceso de migracion para {settings.COMPANY_FULL_NAME} (RIF: {settings.COMPANY_RIF}) de {fecha_desde_str} a {fecha_hasta_str}")
 
@@ -591,8 +598,10 @@ def migrar_facturas():
             WHERE emision BETWEEN :fecha_desde AND :fecha_hasta
               AND estatusdoc != '9'
               AND tipodoc = 'FAC'
-            ORDER BY emision, documento
         """
+        if doc_num_opt:
+            query_header += "\n              AND TRIM(LEADING '0' FROM documento) = :doc_num"
+        query_header += "\n            ORDER BY emision, documento"
 
         query_details_bulk = """
             SELECT 
@@ -612,14 +621,20 @@ def migrar_facturas():
             WHERE operti.emision BETWEEN :fecha_desde AND :fecha_hasta
               AND operti.estatusdoc != '9'
               AND operti.tipodoc = 'FAC'
-            ORDER BY opermv.agencia, opermv.documento, opermv.codigo
         """
+        if doc_num_opt:
+            query_details_bulk += "\n              AND TRIM(LEADING '0' FROM operti.documento) = :doc_num"
+        query_details_bulk += "\n            ORDER BY opermv.agencia, opermv.documento, opermv.codigo"
 
         escribir_log("Leyendo documentos de venta desde el origen...")
+        query_params = {"fecha_desde": fecha_desde_str, "fecha_hasta": fecha_hasta_str}
+        if doc_num_opt:
+            query_params["doc_num"] = doc_num_opt
+
         df_header = pd.read_sql_query(
             text(query_header),
             con=source,
-            params={"fecha_desde": fecha_desde_str, "fecha_hasta": fecha_hasta_str}
+            params=query_params
         )
 
         if df_header.empty:
@@ -632,7 +647,7 @@ def migrar_facturas():
         df_details_all = pd.read_sql_query(
             text(query_details_bulk),
             con=source,
-            params={"fecha_desde": fecha_desde_str, "fecha_hasta": fecha_hasta_str}
+            params=query_params
         )
 
         detalles_por_doc = {}
@@ -824,9 +839,20 @@ def migrar_facturas():
                 head_dict['DOC_TIPORG'] = ''
                 head_dict['DOC_CODPER'] = ''
                 head_dict['DOC_IVAREB'] = 0.00
-                head_dict['DOC_IVABAS'] = 0.00
+                mto_iva = float(head_dict.get('DOC_MTOIVA') or 0.0)
+                head_dict['DOC_IVABS'] = mto_iva
+                head_dict['DOC_IVABAS'] = mto_iva
                 head_dict['DOC_BASITF'] = 0.00
-                head_dict['DOC_DI'] = 0.00
+                
+                # Calcular DOC_DI = totalfinal / factorreferencial
+                total_final = float(head_dict.get('DOC_NETO') or 0.0)
+                factor_ref_orig = float(row.get('DOC_VALCA2') or 0.0)
+                if factor_ref_orig > 0:
+                    head_dict['DOC_DI'] = total_final / factor_ref_orig
+                elif factor_ref > 0:
+                    head_dict['DOC_DI'] = total_final / factor_ref
+                else:
+                    head_dict['DOC_DI'] = 0.00
                 head_dict['DOC_MTOITF'] = 0.00
                 head_dict['DOC_PORITF'] = 0.00
                 
@@ -903,3 +929,83 @@ def migrar_facturas():
         import traceback
         escribir_log(traceback.format_exc(), mostrar_pantalla=False)
         console.print(f"[bold red][ERROR] Ocurrió un error general: {e}[/]")
+
+def migrar_maestros_desde_adaptapro(engine_pskloud, engine_adaptapro):
+    """
+    Migra todos los clientes, vendedores, productos y grupos desde AdaptaPro (destino)
+    hacia PSKLOUD (origen).
+    """
+    console.print("\n[bold cyan]Iniciando migración de Maestros desde AdaptaPro a PSKLOUD...[/]")
+    escribir_log("Iniciando migración masiva de Maestros desde AdaptaPro a PSKLOUD...")
+
+    from src.extractors.ad_to_ps import (
+        migrar_cliente_faltante,
+        migrar_vendedor_faltante,
+        migrar_producto_faltante
+    )
+
+    # 1. Clientes
+    try:
+        console.print("[cyan]Procesando clientes...[/]")
+        with engine_adaptapro.connect() as conn_ad:
+            res_ad = conn_ad.execute(text("SELECT CLI_CODIGO FROM dpclientes")).fetchall()
+            clientes_ad = [r[0].strip() for r in res_ad if r[0]]
+            
+        with engine_pskloud.connect() as conn_ps:
+            res_ps = conn_ps.execute(text("SELECT codigo FROM cliempre")).fetchall()
+            clientes_ps = {r[0].strip().upper() for r in res_ps if r[0]}
+            
+        cant_cli = 0
+        for cod in clientes_ad:
+            if cod.upper() not in clientes_ps:
+                if migrar_cliente_faltante(engine_adaptapro, engine_pskloud, cod):
+                    cant_cli += 1
+        console.print(f"[green]Clientes migrados con éxito: {cant_cli}[/]")
+    except Exception as e:
+        console.print(f"[bold red]Error migrando clientes: {e}[/]")
+        escribir_log(f"[ERROR] Error al migrar clientes masivamente: {e}")
+
+    # 2. Vendedores
+    try:
+        console.print("[cyan]Procesando vendedores...[/]")
+        with engine_adaptapro.connect() as conn_ad:
+            res_ad = conn_ad.execute(text("SELECT VEN_CODIGO FROM dpvendedor")).fetchall()
+            vendedores_ad = [r[0].strip() for r in res_ad if r[0]]
+            
+        with engine_pskloud.connect() as conn_ps:
+            res_ps = conn_ps.execute(text("SELECT codigo FROM listvend")).fetchall()
+            vendedores_ps = {r[0].strip().upper() for r in res_ps if r[0]}
+            
+        cant_ven = 0
+        for cod in vendedores_ad:
+            if cod.upper() not in vendedores_ps:
+                if migrar_vendedor_faltante(engine_adaptapro, engine_pskloud, cod):
+                    cant_ven += 1
+        console.print(f"[green]Vendedores migrados con éxito: {cant_ven}[/]")
+    except Exception as e:
+        console.print(f"[bold red]Error migrando vendedores: {e}[/]")
+        escribir_log(f"[ERROR] Error al migrar vendedores masivamente: {e}")
+
+    # 3. Productos (esto también migrará los grupos al vuelo)
+    try:
+        console.print("[cyan]Procesando productos...[/]")
+        with engine_adaptapro.connect() as conn_ad:
+            res_ad = conn_ad.execute(text("SELECT INV_CODIGO FROM dpinv")).fetchall()
+            productos_ad = [r[0].strip() for r in res_ad if r[0]]
+            
+        with engine_pskloud.connect() as conn_ps:
+            res_ps = conn_ps.execute(text("SELECT codigo FROM articulo")).fetchall()
+            productos_ps = {r[0].strip().upper() for r in res_ps if r[0]}
+            
+        cant_prod = 0
+        for cod in productos_ad:
+            if cod.upper() not in productos_ps:
+                if migrar_producto_faltante(engine_adaptapro, engine_pskloud, cod):
+                    cant_prod += 1
+        console.print(f"[green]Productos migrados con éxito: {cant_prod}[/]")
+    except Exception as e:
+        console.print(f"[bold red]Error migrando productos: {e}[/]")
+        escribir_log(f"[ERROR] Error al migrar productos masivamente: {e}")
+
+    escribir_log("Migración masiva de Maestros finalizada.")
+    console.print("[bold green]Proceso de migración de Maestros completado.[/]\n")

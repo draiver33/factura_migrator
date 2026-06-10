@@ -629,6 +629,13 @@ def migrar_facturas():
     fecha_desde_str = normalizar_fecha(fecha_desde_str)
     fecha_hasta_str = normalizar_fecha(fecha_hasta_str)
 
+    doc_num_opt = None
+    if settings.TEST_SINGLE_DOC:
+        doc_input = Prompt.ask("Documento a migrar (opcional, sin ceros)", default="")
+        if doc_input.strip():
+            doc_num_opt = doc_input.strip().lstrip('0')
+
+
     console.print(f"[bold green][MIGRANDO] Migrando desde {fecha_desde_str} hasta {fecha_hasta_str}[/]")
     escribir_log(f"Iniciando proceso de migracion para {settings.COMPANY_FULL_NAME} (RIF: {settings.COMPANY_RIF}) de {fecha_desde_str} a {fecha_hasta_str}")
 
@@ -788,8 +795,10 @@ def migrar_facturas():
               AND DOC_TIPTRA='D' 
               AND DOC_FECHA>=:fecha_desde 
               AND DOC_FECHA<=:fecha_hasta
-            ORDER BY DOC_FECHA, DOC_NUMERO
         """
+        if doc_num_opt:
+            query_header += "\n              AND TRIM(LEADING '0' FROM DOC_NUMERO) = :doc_num"
+        query_header += "\n            ORDER BY DOC_FECHA, DOC_NUMERO"
 
         # Definición de expresiones dinámicas para detalles (DPMOVINV)
         expr_mov_codsuc = "RIGHT(MOV_CODSUC, 3)" if "mov_codsuc" in dpmovinv_cols else "'001'"
@@ -883,15 +892,21 @@ def migrar_facturas():
             WHERE DOC_FECHA>=:fecha_desde 
               AND DOC_FECHA<=:fecha_hasta 
               AND DOC_TIPDOC='FAV' 
-              AND MOV_INVACT=1              
-            ORDER BY DOC_FECHA, DOC_NUMERO, {expr_mov_codigo}
+              AND MOV_INVACT=1
         """
+        if doc_num_opt:
+            query_details_bulk += "\n              AND TRIM(LEADING '0' FROM DOC_NUMERO) = :doc_num"
+        query_details_bulk += f"\n            ORDER BY DOC_FECHA, DOC_NUMERO, {expr_mov_codigo}"
 
         escribir_log("Leyendo documentos de venta desde Adaptapro (origen)...")
+        query_params = {"fecha_desde": fecha_desde_str, "fecha_hasta": fecha_hasta_str}
+        if doc_num_opt:
+            query_params["doc_num"] = doc_num_opt
+
         df_header = pd.read_sql_query(
             text(query_header),
             con=source,
-            params={"fecha_desde": fecha_desde_str, "fecha_hasta": fecha_hasta_str}
+            params=query_params
         )
 
         if df_header.empty:
@@ -904,7 +919,7 @@ def migrar_facturas():
         df_details_all = pd.read_sql_query(
             text(query_details_bulk),
             con=source,
-            params={"fecha_desde": fecha_desde_str, "fecha_hasta": fecha_hasta_str}
+            params=query_params
         )
 
         detalles_por_doc = {}

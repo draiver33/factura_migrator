@@ -1,8 +1,7 @@
 sqlalchemy>=2.0
 pandas
+pymysql
 mysql-connector-python
-psycopg2-binary
 python-dotenv
-typer[all]
 rich
-tqdm
+pyinstaller

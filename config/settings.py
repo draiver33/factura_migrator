@@ -4,7 +4,11 @@ from pathlib import Path
 
 # Cargar .env
 env_path = Path(__file__).parent.parent / ".env"
-load_dotenv(dotenv_path=env_path)
+try:
+    load_dotenv(dotenv_path=env_path, encoding="utf-8")
+except UnicodeDecodeError:
+    load_dotenv(dotenv_path=env_path, encoding="latin-1")
+
 
 class Settings:
     SOURCE_DB = {
@@ -31,5 +35,7 @@ class Settings:
 
     SISTEMA_ORIGEN = os.getenv("SISTEMA_ORIGEN", "PSKLOUD")
     SISTEMA_DESTINO = os.getenv("SISTEMA_DESTINO", "Adaptapro")
+    MigMaeDes = os.getenv("MigMaeDes", "false").strip().lower() == "true"
+    TEST_SINGLE_DOC = os.getenv("TEST_SINGLE_DOC", "false").strip().lower() == "true"
 
 settings = Settings()
