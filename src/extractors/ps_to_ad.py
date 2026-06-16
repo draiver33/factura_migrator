@@ -20,6 +20,21 @@ def normalizar_fecha(fecha_str):
             continue
     return fecha_str
 
+def obtener_factura_asociada_nc(row):
+    for field in ['referencia', 'refmanual']:
+        val = str(row.get(field, '') or '').strip()
+        if val:
+            if val.upper().startswith('FAC'):
+                val = val[3:]
+            val_clean = val.strip().lstrip('0')
+            if val_clean.isdigit():
+                return val_clean.zfill(8)
+    if str(row.get('tipo_nc', '')).strip().upper() != 'DEV':
+        val = str(row.get('aplicadoa', '') or '').strip().lstrip('0')
+        if val.isdigit():
+            return val.zfill(8)
+    return None
+
 def cargar_catalogos_destino(target):
     escribir_log(f"Cargando Archivos Maestros de {SISTEMA_DESTINO}...")
     
@@ -503,39 +518,135 @@ def migrar_producto_faltante(source, target, cod_producto):
         escribir_log(traceback.format_exc(), mostrar_pantalla=False)
         return False
 
-def migrar_facturas():
+def migrar_facturas(auto=False):
     console.print(f"[bold cyan]=== Migrar datos de {SISTEMA_ORIGEN} a {SISTEMA_DESTINO} ===[/]")
     console.print(f"[bold cyan]=== Empresa: {settings.COMPANY_FULL_NAME} (RIF: {settings.COMPANY_RIF}) ===[/]")
     
     clientes_creados = []
     productos_creados = []
     vendedores_creados = []
+    cuentas_a_insertar = []
+    retenciones_a_insertar = []
 
-    from datetime import timedelta
-    yesterday = datetime.now() - timedelta(days=1)
-    yesterday_str = yesterday.strftime("%d/%m/%Y")
+    next_control = None
+    control_date_str = None
+    fecha_desde_str = None
+    fecha_hasta_str = None
 
-    fecha_desde_str = Prompt.ask("Fecha desde (DD/MM/YYYY)", default=yesterday_str)
-    fecha_hasta_str = Prompt.ask("Fecha hasta (DD/MM/YYYY)", default=yesterday_str)
+    if not auto:
+        from datetime import timedelta
+        yesterday = datetime.now() - timedelta(days=1)
+        yesterday_str = yesterday.strftime("%d/%m/%Y")
 
-    fecha_desde_str = normalizar_fecha(fecha_desde_str)
-    fecha_hasta_str = normalizar_fecha(fecha_hasta_str)
+        fecha_desde_str = Prompt.ask("Fecha desde (DD/MM/YYYY)", default=yesterday_str)
+        fecha_hasta_str = Prompt.ask("Fecha hasta (DD/MM/YYYY)", default=yesterday_str)
+
+        fecha_desde_str = normalizar_fecha(fecha_desde_str)
+        fecha_hasta_str = normalizar_fecha(fecha_hasta_str)
 
     doc_num_opt = None
-    if settings.TEST_SINGLE_DOC:
+    if not auto and settings.TEST_SINGLE_DOC:
         doc_input = Prompt.ask("Documento a migrar (opcional, sin ceros)", default="")
         if doc_input.strip():
             doc_num_opt = doc_input.strip().lstrip('0')
 
-
-    console.print(f"[bold green][MIGRANDO] Migrando desde {fecha_desde_str} hasta {fecha_hasta_str}[/]")
-    escribir_log(f"Iniciando proceso de migracion para {settings.COMPANY_FULL_NAME} (RIF: {settings.COMPANY_RIF}) de {fecha_desde_str} a {fecha_hasta_str}")
+    if not auto:
+        console.print(f"[bold green][MIGRANDO] Migrando desde {fecha_desde_str} hasta {fecha_hasta_str}[/]")
+        escribir_log(f"Iniciando proceso de migracion para {settings.COMPANY_FULL_NAME} (RIF: {settings.COMPANY_RIF}) de {fecha_desde_str} a {fecha_hasta_str}")
+    else:
+        console.print(f"[bold green][MIGRANDO AUTOMÁTICO] Iniciando migración automática...[/]")
 
     try:
         source = get_source_engine()
         target = get_target_engine()
+
+        if auto:
+            console.print("[bold cyan]Buscando último número de control en AdaptaPro (destino)...[/]")
+            max_control = 0
+            try:
+                with target.connect() as conn:
+                    res = conn.execute(text("SELECT DOC_NUMFIS FROM dpdoccli WHERE DOC_TIPDOC IN ('FAV', 'DEB', 'CRE') AND DOC_NUMFIS IS NOT NULL AND DOC_NUMFIS != ''")).fetchall()
+                    ordens = []
+                    for r in res:
+                        val = r[0]
+                        if isinstance(val, bytes):
+                            val = val.decode('utf-8', errors='ignore')
+                        val_str = str(val).strip()
+                        digits = ''.join(c for c in val_str if c.isdigit())
+                        if digits:
+                            ordens.append(int(digits))
+                    if ordens:
+                        max_control = max(ordens)
+                    
+                    # Buscar la fecha de ese control en AdaptaPro (destino)
+                    if max_control > 0:
+                        res_date = conn.execute(text(
+                            "SELECT DOC_FECHA FROM dpdoccli WHERE DOC_TIPDOC IN ('FAV', 'DEB', 'CRE') AND (DOC_NUMFIS = :max_ctrl OR CAST(DOC_NUMFIS AS UNSIGNED) = :max_ctrl_int) ORDER BY DOC_FECHA DESC LIMIT 1"
+                        ), {"max_ctrl": str(max_control), "max_ctrl_int": max_control}).scalar()
+                        if res_date:
+                            if hasattr(res_date, 'strftime'):
+                                control_date_str = res_date.strftime('%Y-%m-%d')
+                            else:
+                                control_date_str = str(res_date)
+                            console.print(f"[bold green]Fecha del último control {max_control} en AdaptaPro: {control_date_str}[/]")
+                            escribir_log(f"Fecha del último control {max_control} en AdaptaPro: {control_date_str}")
+            except Exception as e:
+                escribir_log(f"[WARNING] Error al buscar el último control/fecha en AdaptaPro: {e}")
+                console.print(f"[yellow]Advertencia: No se pudo obtener el último control de la base de datos de destino ({e}). Se asumirá control inicial 0.[/]")
+            
+            # Buscar la fecha del último control en PSKLOUD (origen) si no se encontró en destino
+            if max_control > 0 and not control_date_str:
+                try:
+                    with source.connect() as conn_src:
+                        res_date_src = conn_src.execute(text(
+                            "SELECT emision FROM operti WHERE (orden = :max_ctrl OR CAST(orden AS UNSIGNED) = :max_ctrl_int) AND estatusdoc != '9' AND tipodoc IN ('FAC', 'N/D', 'N/C') ORDER BY emision DESC LIMIT 1"
+                        ), {"max_ctrl": str(max_control), "max_ctrl_int": max_control}).scalar()
+                        if res_date_src:
+                            if hasattr(res_date_src, 'strftime'):
+                                control_date_str = res_date_src.strftime('%Y-%m-%d')
+                            else:
+                                control_date_str = str(res_date_src)
+                            console.print(f"[bold green]Fecha del último control {max_control} en PSKLOUD (origen): {control_date_str}[/]")
+                            escribir_log(f"Fecha del último control {max_control} en PSKLOUD (origen): {control_date_str}")
+                except Exception as e:
+                    escribir_log(f"[WARNING] Error al buscar la fecha del último control en PSKLOUD: {e}")
+
+            next_control = max_control + 1
+            console.print(f"[bold green]Último control en AdaptaPro: {max_control}. Próximo a migrar: {next_control}[/]")
+            escribir_log(f"Iniciando proceso de migracion automatica para {settings.COMPANY_FULL_NAME} (RIF: {settings.COMPANY_RIF}) desde control {next_control}")
         
         clientes_set, productos_set, documentos_set, grupos_set, vendedores_set = cargar_catalogos_destino(target)
+
+        # Cargar retenciones ya existentes para evitar duplicados, y buscar el próximo correlativo RTI
+        retenciones_existentes = set()
+        next_rti_num = 1
+        if settings.MIGRATE_RETENCIONES_IVA_VENTAS:
+            try:
+                with target.connect() as conn:
+                    # Cargar existentes
+                    res_rtis = conn.execute(text("SELECT RTI_NUMCLI, RTI_NUMERO FROM dpdocclirti")).fetchall()
+                    for r in res_rtis:
+                        r0 = (r[0].decode('utf-8', errors='ignore') if isinstance(r[0], bytes) else r[0]) if r[0] else ""
+                        r1 = (r[1].decode('utf-8', errors='ignore') if isinstance(r[1], bytes) else r[1]) if r[1] else ""
+                        retenciones_existentes.add((r0.strip().upper(), r1.strip().upper()))
+                    
+                    # Buscar el número de RTI máximo
+                    res_max = conn.execute(text("SELECT DOC_NUMERO FROM dpdoccli WHERE DOC_TIPDOC = 'RTI' AND DOC_NUMERO IS NOT NULL AND DOC_NUMERO != ''")).fetchall()
+                    nums = []
+                    for r in res_max:
+                        val = r[0]
+                        if isinstance(val, bytes):
+                            val = val.decode('utf-8', errors='ignore')
+                        val_str = str(val).strip()
+                        digits = ''.join(c for c in val_str if c.isdigit())
+                        if digits:
+                            nums.append(int(digits))
+                    if nums:
+                        next_rti_num = max(nums) + 1
+                console.print(f"[bold green]Último número de RTI en AdaptaPro: {next_rti_num - 1 if nums else 0}. Próximo a migrar: {next_rti_num}[/]")
+                escribir_log(f"Último número de RTI en AdaptaPro: {next_rti_num - 1 if nums else 0}. Próximo: {next_rti_num}")
+            except Exception as e:
+                escribir_log(f"[WARNING] Error al inicializar datos de retenciones desde destino: {e}")
 
         # Cargar tasas de tasabcv de Adaptapro (destino) si existe
         tasabcv_rates = {}
@@ -579,31 +690,80 @@ def migrar_facturas():
         dpdoccli_col_types = {k.upper(): v for k, v in dpdoccli_col_types.items()}
         dpdoccli_cols = set(dpdoccli_col_types.keys())
 
-        query_header = """
+        real_dpdocclicta, dpdocclicta_col_types = obtener_columnas_y_tipos(target, 'dpdocclicta')
+        dpdocclicta_col_types = {k.upper(): v for k, v in dpdocclicta_col_types.items()}
+        dpdocclicta_cols = set(dpdocclicta_col_types.keys())
+
+        # Obtener la fecha mínima para la migración de retenciones en modo automático
+        min_auto_date = control_date_str
+        if auto and settings.MIGRATE_RETENCIONES_IVA_VENTAS and not min_auto_date:
+            try:
+                with source.connect() as conn:
+                    query_min_date = """
+                        SELECT MIN(emision) 
+                        FROM operti 
+                        WHERE CAST(orden AS UNSIGNED) >= :next_control 
+                          AND estatusdoc != '9' 
+                          AND tipodoc IN ('FAC', 'N/D', 'N/C')
+                    """
+                    res_min = conn.execute(text(query_min_date), {"next_control": next_control}).scalar()
+                    if res_min:
+                        if hasattr(res_min, 'strftime'):
+                            min_auto_date = res_min.strftime('%Y-%m-%d')
+                        else:
+                            min_auto_date = str(res_min)
+                        escribir_log(f"Fecha mínima de facturación detectada para retenciones (fallback): {min_auto_date}")
+            except Exception as e:
+                escribir_log(f"[WARNING] Error al obtener fecha mínima para retenciones en auto-migración: {e}")
+
+        if auto:
+            where_clause_header = """
+                WHERE estatusdoc != '9'
+                  AND (
+                      (tipodoc IN ('FAC', 'N/D', 'N/C') AND CAST(orden AS UNSIGNED) >= :next_control)
+                      OR
+                      (:migrate_ret = 1 AND tipodoc = 'RET' AND emision >= :min_auto_date)
+                  )
+            """
+            where_clause_details = "WHERE CAST(operti.orden AS UNSIGNED) >= :next_control AND operti.estatusdoc != '9' AND operti.tipodoc = 'FAC'"
+        else:
+            where_clause_header = """
+                WHERE emision BETWEEN :fecha_desde AND :fecha_hasta
+                  AND estatusdoc != '9'
+                  AND (
+                      tipodoc IN ('FAC', 'N/D', 'N/C')
+                      OR
+                      (:migrate_ret = 1 AND tipodoc = 'RET')
+                  )
+            """
+            where_clause_details = "WHERE operti.emision BETWEEN :fecha_desde AND :fecha_hasta AND operti.estatusdoc != '9' AND operti.tipodoc = 'FAC'"
+
+        query_header = f"""
             SELECT 
                 agencia, tipodoc, documento, codcliente,
                 CONCAT('000', agencia) as DOC_CODSUC,
-                IF(tipodoc='FAC','FAV',tipodoc) as DOC_TIPDOC,
-                IF(tipodoc='N/C',-1,1) as DOC_CXC,
+                IF(tipodoc='FAC','FAV',IF(tipodoc='N/D','DEB',IF(tipodoc='N/C','CRE',IF(tipodoc='RET','RTI',tipodoc)))) as DOC_TIPDOC,
+                IF(tipodoc='N/C' OR tipodoc='RET',-1,1) as DOC_CXC,
                 CONCAT('00', documento) as DOC_NUMERO,
                 orden as DOC_NUMFIS, emision as DOC_FECHA, vendedor as DOC_CODVEN, codcliente as DOC_CODIGO,
                 'Bs' as DOC_CODMON, totalfinal as DOC_NETO, 0 as DOC_DCTO, '00000001' AS DOC_CENCOS,
-                totimpuest as DOC_MTOIVA, totbruto as DOC_BASNET, vence as DOC_FCHVEN, 'AC' as DOC_ESTADO,
+                totimpuest as DOC_MTOIVA, IF(tipodoc='N/D' OR (tipodoc='N/C' AND totbruto=0), totneto, totbruto) as DOC_BASNET, vence as DOC_FCHVEN, 'AC' as DOC_ESTADO,
                 1 AS DOC_ACT, IF(diascred>0,'CREDITO','CONTADO') AS DOC_CONDIC, diascred as DOC_PLAZO,
                 factorreferencial as DOC_VALCA2, 'N' as DOC_ZONANL, 'D' as DOC_TIPTRA, '000' as DOC_USUARI,
                 RIGHT(fechayhora,8) DOC_HORA, 'N' AS DOC_DESTIN, 0 AS DOC_ANUFIS,
-                IF(tipodoc='FAC','V','D') as DOC_DOCORG, 1 AS DOC_IMPRES, '000000000000' AS DOC_CODTER,            
-                'A' AS DOC_SERFIS, 'Libre' AS DOC_MODFIS, recepcion AS DOC_FCHREC
+                IF(tipodoc='FAC' OR (tipodoc='N/C' AND tipo_nc='DEV'), 'V', 'D') as DOC_DOCORG, 1 AS DOC_IMPRES, '000000000000' AS DOC_CODTER,            
+                'A' AS DOC_SERFIS, 'Libre' AS DOC_MODFIS, recepcion AS DOC_FCHREC,
+                IF(tipodoc='FAC' OR COALESCE(referencia, '') = '', '', LPAD(TRIM(referencia), 10, '0')) as DOC_FACAFE,
+                notas as DOC_NOTAS,
+                referencia, tipo_nc, aplicadoa, refmanual, totbruto, totneto, totalfinal
             FROM operti 
-            WHERE emision BETWEEN :fecha_desde AND :fecha_hasta
-              AND estatusdoc != '9'
-              AND tipodoc = 'FAC'
+            {where_clause_header}
         """
         if doc_num_opt:
             query_header += "\n              AND TRIM(LEADING '0' FROM documento) = :doc_num"
-        query_header += "\n            ORDER BY emision, documento"
+        query_header += "\n            ORDER BY fechayhora, documento"
 
-        query_details_bulk = """
+        query_details_bulk = f"""
             SELECT 
                 opermv.codigo as MOV_CODIGO, CONCAT('000', opermv.agencia) as MOV_CODSUC, 'FAV' as MOV_TIPDOC,
                 CONCAT('00', opermv.documento) as MOV_DOCUME, operti.codcliente as MOV_CODCTA, opermv.fechadoc as MOV_FECHA,
@@ -618,16 +778,25 @@ def migrar_facturas():
             INNER JOIN operti ON opermv.agencia = operti.agencia 
                              AND opermv.tipodoc = operti.tipodoc 
                              AND opermv.documento = operti.documento
-            WHERE operti.emision BETWEEN :fecha_desde AND :fecha_hasta
-              AND operti.estatusdoc != '9'
-              AND operti.tipodoc = 'FAC'
+            {where_clause_details}
         """
         if doc_num_opt:
             query_details_bulk += "\n              AND TRIM(LEADING '0' FROM operti.documento) = :doc_num"
         query_details_bulk += "\n            ORDER BY opermv.agencia, opermv.documento, opermv.codigo"
 
         escribir_log("Leyendo documentos de venta desde el origen...")
-        query_params = {"fecha_desde": fecha_desde_str, "fecha_hasta": fecha_hasta_str}
+        if auto:
+            query_params = {
+                "next_control": next_control,
+                "min_auto_date": min_auto_date or '9999-12-31',
+                "migrate_ret": 1 if settings.MIGRATE_RETENCIONES_IVA_VENTAS else 0
+            }
+        else:
+            query_params = {
+                "fecha_desde": fecha_desde_str,
+                "fecha_hasta": fecha_hasta_str,
+                "migrate_ret": 1 if settings.MIGRATE_RETENCIONES_IVA_VENTAS else 0
+            }
         if doc_num_opt:
             query_params["doc_num"] = doc_num_opt
 
@@ -638,7 +807,10 @@ def migrar_facturas():
         )
 
         if df_header.empty:
-            escribir_log("No se encontraron documentos en el rango de fechas seleccionado.")
+            if auto:
+                escribir_log(f"No se encontraron documentos nuevos desde el control {next_control} en adelante.")
+            else:
+                escribir_log("No se encontraron documentos en el rango de fechas seleccionado.")
             return
 
         escribir_log(f"-> Se encontraron {len(df_header)} documentos en origen.")
@@ -656,8 +828,42 @@ def migrar_facturas():
                 key = f"{str(ag).strip()}|{str(td).strip()}|{str(doc).strip()}"
                 detalles_por_doc[key] = group
 
+        devolmv_por_doc = {}
+        nc_dev_docs = df_header[(df_header['tipodoc'] == 'N/C') & (df_header['tipo_nc'] == 'DEV')]
+        if not nc_dev_docs.empty:
+            aplicado_vals = nc_dev_docs['aplicadoa'].str.strip().unique().tolist()
+            aplicado_vals = [v for v in aplicado_vals if v]
+            if aplicado_vals:
+                escribir_log(f"Leyendo detalles de devoluciones (devolmv) para {len(aplicado_vals)} documentos...")
+                in_placeholder = ", ".join([f":ap_{i}" for i in range(len(aplicado_vals))])
+                query_devolmv = f"""
+                    SELECT 
+                        codigo as MOV_CODIGO, CONCAT('000', agencia) as MOV_CODSUC, 'CRE' as MOV_TIPDOC,
+                        documento as devol_doc, cantidad as MOV_CANTID, preciounit as MOV_PRECIO,
+                        montoneto as MOV_TOTAL, timpueprc as MOV_IVA,
+                        unidad as MOV_UNDMED, CONCAT('0', almacen) as MOV_CODALM, costounit as MOV_COSTO,
+                        0 as MOV_DESCUE, 'S000' AS MOV_CODTRA, 0 AS MOV_EXPORT, 'A' AS MOV_LISTA, 'I' AS MOV_TIPO,
+                        1 AS MOV_INVACT, 1 AS MOV_CXUND, IF(timpueprc > 0, 'GN', 'EX') AS MOV_TIPIVA,
+                        -1 AS MOV_FISICO, -1 AS MOV_LOGICO, -1 AS MOV_CONTAB, 'V' AS MOV_APLORG, '00000001' AS MOV_CENCOS,
+                        fechadoc as MOV_FECHA, '00:00:00' as MOV_HORA,
+                        agencia, tipodoc, documento, grupo as opermv_grupo
+                    FROM devolmv
+                    WHERE documento IN ({in_placeholder})
+                """
+                params_devolmv = {f"ap_{i}": val for i, val in enumerate(aplicado_vals)}
+                df_devolmv_all = pd.read_sql_query(
+                    text(query_devolmv),
+                    con=source,
+                    params=params_devolmv
+                )
+                if not df_devolmv_all.empty:
+                    for doc_val, group in df_devolmv_all.groupby('devol_doc'):
+                        devolmv_por_doc[str(doc_val).strip()] = group
+
         headers_a_insertar = []
         detalles_a_insertar = []
+        pending_updates = []
+        invoice_lines_cache = {}
 
         cant_omitidos_duplicados = 0
         cant_omitidos_cliente = 0
@@ -665,7 +871,30 @@ def migrar_facturas():
         cant_omitidos_sin_detalle = 0
         cant_aceptados = 0
 
+        def get_invoice_lines(conn_target, inv_doc):
+            if inv_doc in invoice_lines_cache:
+                return invoice_lines_cache[inv_doc]
+            query_inv = """
+                SELECT MOV_ITEM, MOV_CODIGO, MOV_CANTID, MOV_EXPORT, MOV_PRECIO 
+                FROM dpmovinv 
+                WHERE MOV_TIPDOC = 'FAV' AND MOV_DOCUME = :inv_doc
+            """
+            res = conn_target.execute(text(query_inv), {"inv_doc": inv_doc}).fetchall()
+            lines = [
+                {
+                    "MOV_ITEM": ((r[0].decode('utf-8', errors='ignore') if isinstance(r[0], bytes) else r[0]) if r[0] else ""),
+                    "MOV_CODIGO": ((r[1].decode('utf-8', errors='ignore') if isinstance(r[1], bytes) else r[1]) if r[1] else ""),
+                    "MOV_CANTID": float(r[2] or 0.0),
+                    "MOV_EXPORT": float(r[3] or 0.0),
+                    "MOV_PRECIO": float(r[4] or 0.0)
+                }
+                for r in res
+            ]
+            invoice_lines_cache[inv_doc] = lines
+            return lines
+
         escribir_log("Iniciando validaciones de consistencia...")
+        conn_target = target.connect()
         for idx, row in df_header.iterrows():
             agencia = row['agencia']
             tipodoc = row['tipodoc']
@@ -675,6 +904,169 @@ def migrar_facturas():
             doc_tipdoc = row['DOC_TIPDOC'].strip()
             doc_numero = row['DOC_NUMERO'].strip()
             codcliente = str(row['DOC_CODIGO']).strip()
+
+            # --- NUEVA SECCIÓN: MIGRAR RETENCIONES DE IVA ---
+            if tipodoc.strip().upper() == 'RET':
+                referencia_clean = str(row.get('referencia', '') or '').strip().upper()
+                aplicadoa_clean = str(row.get('aplicadoa', '') or '').strip().zfill(10).upper()
+                
+                # Evitar duplicados usando la tupla (referencia, aplicadoa)
+                if (referencia_clean, aplicadoa_clean) in retenciones_existentes:
+                    cant_omitidos_duplicados += 1
+                    escribir_log(f"OMITIDO (Ya existe en destino) - Retención Comprobante: {referencia_clean} para Factura: {aplicadoa_clean}", mostrar_pantalla=False)
+                    continue
+
+                if codcliente.upper() not in clientes_set:
+                    nombre_creado = migrar_cliente_faltante(source, target, codcliente)
+                    if nombre_creado:
+                        clientes_set.add(codcliente.upper())
+                        if nombre_creado != 'Existente':
+                            clientes_creados.append((codcliente, nombre_creado))
+                    else:
+                        cant_omitidos_cliente += 1
+                        escribir_log(f"[ADVERTENCIA] OMITIDO (Cliente no existe en destino y no pudo crearse) - Cliente: {codcliente} | Retención Comprobante: {referencia_clean}")
+                        continue
+                
+                # Determinar número de documento RTI correlativo en destino
+                doc_numero = str(next_rti_num).zfill(10)
+                next_rti_num += 1
+
+                # Buscar el vendedor y sucursal de la factura asociada
+                vendedor_asociado = "000001"
+                sucursal_asociada = "000001"
+                try:
+                    found_in_batch = False
+                    for h in headers_a_insertar:
+                        if h.get('DOC_TIPDOC') == 'FAV' and h.get('DOC_NUMERO') == aplicadoa_clean:
+                            vendedor_asociado = h.get('DOC_CODVEN', '000001')
+                            sucursal_asociada = h.get('DOC_CODSUC', '000001')
+                            found_in_batch = True
+                            break
+                    
+                    if not found_in_batch:
+                        res_fac = conn_target.execute(
+                            text("SELECT DOC_CODVEN, DOC_CODSUC FROM dpdoccli WHERE DOC_TIPDOC = 'FAV' AND DOC_NUMERO = :fac_num"),
+                            {"fac_num": aplicadoa_clean}
+                        ).first()
+                        if res_fac:
+                            vendedor_asociado = res_fac[0] or "000001"
+                            sucursal_asociada = res_fac[1] or "000001"
+                except Exception as e:
+                    escribir_log(f"[WARNING] Error buscando factura asociada {aplicadoa_clean} para la retención: {e}")
+
+                # Armar el encabezado de dpdoccli para el documento RTI
+                head_dict = row.to_dict()
+                for col in ['agencia', 'tipodoc', 'documento', 'codcliente']:
+                    head_dict.pop(col, None)
+
+                head_dict['DOC_NUMERO'] = doc_numero
+                head_dict['DOC_CODVEN'] = vendedor_asociado
+                head_dict['DOC_CODSUC'] = sucursal_asociada
+                
+                # Monto de la retención
+                monto_ret = abs(float(row.get('totpagos') or row.get('totalfinal') or 0.0))
+                head_dict['DOC_NETO'] = monto_ret
+                head_dict['DOC_DCTO'] = 0.00
+                head_dict['DOC_RECARG'] = 0.00
+                head_dict['DOC_OTROS'] = 0.00
+                head_dict['DOC_CENCOS'] = '00000001'
+                head_dict['DOC_CODMON'] = 'Bs'
+                head_dict['DOC_CONDIC'] = 'CONTADO'
+                head_dict['DOC_PLAZO'] = 0
+                head_dict['DOC_FCHVEN'] = row.get('vence') or row.get('emision')
+                head_dict['DOC_HORA'] = row.get('DOC_HORA') or datetime.now().strftime("%H:%M:%S")
+                head_dict['DOC_IMPOTR'] = 0.00
+                
+                factor_ref = float(row.get('DOC_VALCA2') or 1.0)
+                if factor_ref == 1.0 or factor_ref == 0.0:
+                    doc_date_str = pd.to_datetime(row.get('DOC_FECHA')).strftime('%Y-%m-%d') if pd.notna(row.get('DOC_FECHA')) else None
+                    if doc_date_str and doc_date_str in tasabcv_rates:
+                        factor_ref = tasabcv_rates[doc_date_str]
+                    else:
+                        factor_ref = 1.0000
+
+                if 'DOC_VALCA2' in dpdoccli_cols:
+                    head_dict['DOC_VALCA2'] = factor_ref
+                if 'DOC_VALCAM' in dpdoccli_cols:
+                    head_dict['DOC_VALCAM'] = factor_ref
+                    
+                head_dict['DOC_NUMMEM'] = 0
+                head_dict['DOC_FAVORI'] = 0
+                head_dict['DOC_ESTADO'] = 'AC'
+                head_dict['DOC_TIPTRA'] = 'D'
+                head_dict['DOC_RECNUM'] = ''
+                head_dict['DOC_CXC'] = -1
+                head_dict['DOC_NUMFIS'] = str(row.get('DOC_NUMFIS') or '').strip()
+                head_dict['DOC_DESTIN'] = 'N'
+                head_dict['DOC_CODTRA'] = '000001'
+                head_dict['DOC_USUARI'] = '001'
+                head_dict['DOC_DESCCO'] = ''
+                head_dict['DOC_ACT'] = 1
+                head_dict['DOC_SERFIS'] = 'A'
+                head_dict['DOC_NUMPAG'] = 1
+                head_dict['DOC_MODFIS'] = 'Libre'
+                head_dict['DOC_FACAFE'] = aplicadoa_clean
+                head_dict['DOC_FCHREC'] = '0000-00-00'
+                head_dict['DOC_MTOCOM'] = 0.00
+                head_dict['DOC_CBTNUM'] = '00000001'
+                head_dict['DOC_ANUFIS'] = 0
+                head_dict['DOC_NUMPER'] = ''
+                head_dict['DOC_ZONANL'] = 'N'
+                head_dict['DOC_DOCORG'] = 'R'
+                head_dict['DOC_GIRNUM'] = ''
+                head_dict['DOC_TIPAFE'] = ''
+                head_dict['DOC_IMPRES'] = 0
+                head_dict['DOC_INVMON'] = 0
+                head_dict['DOC_CREREC'] = 0
+                head_dict['DOC_NUMGTR'] = ''
+                head_dict['DOC_BASNET'] = 0.00
+                head_dict['DOC_PLAEXP'] = ''
+                head_dict['DOC_EXPEXP'] = ''
+                head_dict['DOC_MTOIVA'] = monto_ret
+                head_dict['DOC_SUCCLI'] = ''
+                head_dict['DOC_NUMIMP'] = 0
+                head_dict['DOC_ASODOC'] = ''
+                head_dict['DOC_CODTER'] = '000000000000'
+                head_dict['DOC_FILMAI'] = 0
+                head_dict['DOC_MTOEXE'] = 0.00
+                head_dict['DOC_TIPORG'] = ''
+                head_dict['DOC_CODPER'] = ''
+                head_dict['DOC_IVAREB'] = 0.00
+                
+                iva_bas = float(row.get('totneto') or 0.0)
+                head_dict['DOC_IVABAS'] = iva_bas
+                head_dict['DOC_BASITF'] = 0.00
+                head_dict['DOC_DI'] = 0.00
+                head_dict['DOC_MTOITF'] = 0.00
+                head_dict['DOC_PORITF'] = 0.00
+
+                headers_a_insertar.append(head_dict)
+
+                # Armar el detalle para dpdocclirti
+                porc_ret = 75.00
+                if iva_bas > 0:
+                    porc_ret = round((monto_ret / iva_bas) * 100, 2)
+
+                ret_dict = {
+                    'RTI_NUMTRA': '',
+                    'RTI_TIPDOC': 'FAV',
+                    'RTI_NUMERO': aplicadoa_clean,
+                    'RTI_PORCEN': porc_ret,
+                    'RTI_CODSUC': sucursal_asociada,
+                    'RTI_DOCTIP': 'RTI',
+                    'RTI_DOCNUM': doc_numero,
+                    'RTI_FECHA': row.get('emision'),
+                    'RTI_CONTAB': '',
+                    'RTI_TIPTRA': 'D',
+                    'RTI_NUMCLI': referencia_clean,
+                    'RTI_FCHDEC': row.get('emision')
+                }
+                retenciones_a_insertar.append(ret_dict)
+
+                cant_aceptados += 1
+                escribir_log(f"ACEPTADO (RTI) - Comprobante: {referencia_clean} | Factura: {aplicadoa_clean} | Monto: {monto_ret} | Porcentaje: {porc_ret}%", mostrar_pantalla=False)
+                continue
+            # --- FIN SECCIÓN RETENCIONES ---
 
             doc_key = (doc_codsuc.upper(), doc_tipdoc.upper(), doc_numero.upper())
 
@@ -705,6 +1097,452 @@ def migrar_facturas():
                 else:
                     escribir_log(f"[ADVERTENCIA] Vendedor {codvendedor} no existe en {SISTEMA_ORIGEN} y no pudo crearse en {SISTEMA_DESTINO}. Asignando vendedor por defecto '000001'.")
                     codvendedor_padded = "000001"
+
+            # Si es Nota de Débito (N/D), procesamos directamente su distribución contable en dpdocclicta
+            if tipodoc.strip().upper() == 'N/D':
+                mto_iva = float(row['DOC_MTOIVA'] or 0.0)
+                por_iva = 16.00 if mto_iva > 0 else 0.00
+                tip_iva = 'GN' if mto_iva > 0 else 'EX'
+                
+                notas_str = str(row.get('DOC_NOTAS', '') or '').strip().upper()
+                if not notas_str:
+                    notas_str = "NOTA DE DEBITO"
+                ref_str = str(row.get('DOC_FACAFE', '') or '').strip().lstrip('0')
+                if ref_str:
+                    descri_cta = f"{notas_str} FACT. N° {ref_str}"
+                else:
+                    descri_cta = notas_str
+                    
+                det_cta = {
+                    'CCD_TIPDOC': doc_tipdoc,
+                    'CCD_NUMERO': doc_numero,
+                    'CCD_DESCRI': descri_cta[:60],
+                    'CCD_MONTO': float(row['DOC_BASNET'] or 0.0),
+                    'CCD_CODSUC': doc_codsuc,
+                    'CCD_TIPTRA': 'D',
+                    'CCD_TIPIVA': tip_iva,
+                    'CCD_PORIVA': por_iva,
+                    'CCD_CODCTA': settings.DEB_CODCTA,
+                    'CCD_ITEM': '0001',
+                    'CCD_CENCOS': row.get('DOC_CENCOS', '00000001'),
+                    'CCD_ACT': 1,
+                    'CCD_CTAEGR': settings.DEB_CODCTA,
+                    'CCD_DOCREF': '',
+                    'CCD_TIPCTA': 'C',
+                    'CCD_TOTAL': 0.00,
+                    'CCD_CTAMOD': '000000'
+                }
+                
+                cuentas_a_insertar.append(det_cta)
+                
+                # Armar el encabezado de dpdoccli para la Nota de Débito
+                head_dict = row.to_dict()
+                for col in ['agencia', 'tipodoc', 'documento', 'codcliente', 'DOC_NOTAS']:
+                    head_dict.pop(col, None)
+                    
+                head_dict['DOC_CODVEN'] = codvendedor_padded
+                head_dict['DOC_RECARG'] = 0.00
+                head_dict['DOC_OTROS'] = 0.00
+                head_dict['DOC_IMPOTR'] = 0.00
+                
+                factor_ref = float(row.get('DOC_VALCA2') or 1.0)
+                if factor_ref == 1.0 or factor_ref == 0.0:
+                    doc_date_str = pd.to_datetime(row.get('DOC_FECHA')).strftime('%Y-%m-%d') if pd.notna(row.get('DOC_FECHA')) else None
+                    if doc_date_str and doc_date_str in tasabcv_rates:
+                        factor_ref = tasabcv_rates[doc_date_str]
+                    else:
+                        factor_ref = 1.0000
+
+                if 'DOC_VALCA2' in dpdoccli_cols:
+                    head_dict['DOC_VALCA2'] = factor_ref
+                if 'DOC_VALCAM' in dpdoccli_cols:
+                    head_dict['DOC_VALCAM'] = factor_ref
+                    
+                head_dict['DOC_NUMMEM'] = 0
+                head_dict['DOC_FAVORI'] = 0
+                head_dict['DOC_RECNUM'] = ''
+                head_dict['DOC_CODTRA'] = '000001'
+                head_dict['DOC_DESCCO'] = ''
+                head_dict['DOC_NUMPAG'] = 1
+                head_dict['DOC_MTOCOM'] = 0.00
+                head_dict['DOC_CBTNUM'] = ''
+                head_dict['DOC_NUMPER'] = ''
+                head_dict['DOC_GIRNUM'] = ''
+                head_dict['DOC_TIPAFE'] = ''
+                head_dict['DOC_INVMON'] = 0
+                head_dict['DOC_CREREC'] = 0
+                head_dict['DOC_NUMGTR'] = ''
+                head_dict['DOC_PLAEXP'] = ''
+                head_dict['DOC_EXPEXP'] = ''
+                head_dict['DOC_SUCCLI'] = ''
+                head_dict['DOC_NUMIMP'] = 0
+                head_dict['DOC_ASODOC'] = ''
+                head_dict['DOC_FILMAI'] = 0
+                head_dict['DOC_MTOEXE'] = 0.00
+                head_dict['DOC_TIPORG'] = ''
+                head_dict['DOC_CODPER'] = ''
+                head_dict['DOC_IVAREB'] = 0.00
+                mto_iva = float(head_dict.get('DOC_MTOIVA') or 0.0)
+                head_dict['DOC_IVABS'] = mto_iva
+                head_dict['DOC_IVABAS'] = mto_iva
+                head_dict['DOC_BASITF'] = 0.00
+                
+                total_final = float(head_dict.get('DOC_NETO') or 0.0)
+                if factor_ref > 0:
+                    head_dict['DOC_DI'] = total_final / factor_ref
+                else:
+                    head_dict['DOC_DI'] = 0.00
+                head_dict['DOC_MTOITF'] = 0.00
+                head_dict['DOC_PORITF'] = 0.00
+                
+                headers_a_insertar.append(head_dict)
+                cant_aceptados += 1
+                escribir_log(f"ACEPTADO (N/D) - Doc: {doc_codsuc}-{doc_numero} | Cliente: {codcliente}", mostrar_pantalla=False)
+                continue
+
+            # Si es Nota de Crédito (N/C), procesamos
+            if tipodoc.strip().upper() == 'N/C':
+                tipo_nc = str(row.get('tipo_nc', '')).strip().upper()
+                inv_num = obtener_factura_asociada_nc(row)
+                inv_num_padded = inv_num.zfill(10) if inv_num else None
+                
+                # Determinar si es devolución de productos o descuento
+                if tipo_nc == 'DEV':
+                    # Es devolución
+                    aplicado_doc = str(row.get('aplicadoa', '')).strip()
+                    df_doc_details = devolmv_por_doc.get(aplicado_doc)
+                    
+                    if df_doc_details is None or len(df_doc_details) == 0:
+                        cant_omitidos_sin_detalle += 1
+                        escribir_log(f"[ADVERTENCIA] OMITIDO (N/C DEV sin renglones en devolmv) - Doc: {doc_codsuc}-{doc_numero}")
+                        continue
+                        
+                    nc_valida = True
+                    lineas_temp = []
+                    
+                    # Cargar líneas de factura original en target para poder relacionar
+                    inv_lines = []
+                    if inv_num_padded:
+                        try:
+                            inv_lines = get_invoice_lines(conn_target, inv_num_padded)
+                        except Exception as e:
+                            escribir_log(f"[ADVERTENCIA] Error cargando líneas de factura {inv_num_padded}: {e}")
+                            
+                    for item_idx, det_row in df_doc_details.reset_index(drop=True).iterrows():
+                        cod_producto = str(det_row['MOV_CODIGO']).strip()
+                        
+                        if cod_producto.upper() not in productos_set:
+                            desc_creada = migrar_producto_faltante(source, target, cod_producto)
+                            if desc_creada:
+                                productos_set.add(cod_producto.upper())
+                                if desc_creada != 'Existente':
+                                    productos_creados.append((cod_producto, desc_creada))
+                            else:
+                                cant_omitidos_producto += 1
+                                escribir_log(f"[ERROR] OMITIDO (N/C invalidada - Producto {cod_producto} no existe en destino y no pudo crearse) - Doc: {doc_codsuc}-{doc_numero}")
+                                nc_valida = False
+                                break
+
+                        grupo_orig = det_row.get('opermv_grupo')
+                        if pd.notna(grupo_orig) and str(grupo_orig).strip():
+                            grupo_padded = str(grupo_orig).strip().zfill(gru_codigo_len)
+                            if grupo_padded.upper() not in grupos_set:
+                                if migrar_grupo_faltante(source, target, grupo_orig, gru_codigo_len):
+                                    grupos_set.add(grupo_padded.upper())
+
+                        det_dict = det_row.to_dict()
+                        det_dict['MOV_ITEM'] = str(item_idx + 1).zfill(5)
+                        det_dict['MOV_DOCUME'] = doc_numero
+                        det_dict['MOV_CODCTA'] = codcliente
+                        
+                        und_med = str(det_dict.get('MOV_UNDMED')).strip().upper() if pd.notna(det_dict.get('MOV_UNDMED')) else "UND"
+                        if und_med not in ['KGS', 'UND']:
+                            und_med = 'UND'
+                        det_dict['MOV_UNDMED'] = und_med
+                        
+                        fecha_dt = pd.to_datetime(det_dict['MOV_FECHA'])
+                        fecha_str = fecha_dt.strftime('%Y-%m-%d') if pd.notna(fecha_dt) else ""
+                        hora_str = str(det_dict['MOV_HORA']).strip() if pd.notna(det_dict['MOV_HORA']) else "00:00:00"
+                        
+                        det_dict['MOV_USUARI'] = '000'
+                        det_dict['MOV_FCHHOR'] = f"{fecha_str} {hora_str}"
+                        
+                        det_dict['MOV_CODCOM'] = ''
+                        
+                        # Buscar línea de factura para asociar e incrementar cantidad devuelta (MOV_EXPORT)
+                        cant_retornada = float(det_dict.get('MOV_CANTID') or 0.0)
+                        matched_line = None
+                        if inv_lines:
+                            for l in inv_lines:
+                                if l["MOV_CODIGO"].strip().upper() == cod_producto.upper():
+                                    if l["MOV_CANTID"] - l["MOV_EXPORT"] >= cant_retornada:
+                                        matched_line = l
+                                        break
+                            if not matched_line:
+                                for l in inv_lines:
+                                    if l["MOV_CODIGO"].strip().upper() == cod_producto.upper():
+                                        matched_line = l
+                                        break
+                                        
+                        if matched_line:
+                            det_dict['MOV_ITEM_A'] = matched_line['MOV_ITEM']
+                            det_dict['MOV_ASOTIP'] = 'FAV'
+                            det_dict['MOV_ASODOC'] = doc_numero
+                            
+                            pending_updates.append({
+                                "inv_doc": inv_num_padded,
+                                "inv_item": matched_line["MOV_ITEM"],
+                                "qty_to_add": cant_retornada,
+                                "prod_code": cod_producto
+                            })
+                            matched_line["MOV_EXPORT"] += cant_retornada
+                        else:
+                            det_dict['MOV_ITEM_A'] = ''
+                            det_dict['MOV_ASOTIP'] = ''
+                            det_dict['MOV_ASODOC'] = ''
+                            if inv_num_padded:
+                                escribir_log(f"[ADVERTENCIA] No se encontró renglón coincidente para producto {cod_producto} en factura {inv_num_padded} para la Nota de Crédito {doc_numero}.", mostrar_pantalla=False)
+
+                        det_dict['MOV_IMPOTR'] = 0.00
+                        det_dict['MOV_NUMMEM'] = 0
+                        det_dict['MOV_CODVEN'] = ''
+                        det_dict['MOV_DESCUE'] = float(det_dict.get('MOV_DESCUE')) if pd.notna(det_dict.get('MOV_DESCUE')) else 0.00
+                        det_dict['MOV_EXPORT'] = 0.000
+                        det_dict['MOV_COSTO'] = float(det_dict.get('MOV_COSTO')) if pd.notna(det_dict.get('MOV_COSTO')) else 0.00
+                        det_dict['MOV_MTOCOM'] = 0.00
+                        det_dict['MOV_IMPORT'] = 0.000
+                        det_dict['MOV_CDESC'] = ''
+                        det_dict['MOV_IMPPRO'] = 0.00
+                        det_dict['MOV_EXPEND'] = 0.00
+                        det_dict['MOV_BANDA'] = 0.00
+                        det_dict['MOV_LOTE'] = ''
+                        
+                        for i in range(1, 11):
+                            det_dict[f'MOV_TALL{str(i).zfill(2)}'] = 0
+                            
+                        det_dict['MOV_FCHVEN'] = None
+                        det_dict['MOV_ITEM_C'] = ''
+                        det_dict['MOV_CODPER'] = ''
+                        det_dict['MOV_EXPRES'] = ''
+                        det_dict['MOV_CAPAC'] = 0
+                        det_dict['MOV_CAPAP'] = 0
+                        det_dict['MOV_FILMAI'] = 0
+                        det_dict['MOV_CXUNDE'] = 0.000
+                        det_dict['MOV_NUMCLA'] = 0
+                        det_dict['MOV_MTOCLA'] = 0.00
+                        det_dict['MOV_METCOS'] = ''
+                        det_dict['MOV_REGAUD'] = 0
+                        det_dict['MOV_NUMPAR'] = ''
+                        
+                        lineas_temp.append(det_dict)
+
+                    if not nc_valida:
+                        continue
+                        
+                    # Armar el encabezado de dpdoccli para la Nota de Crédito por Devolución
+                    head_dict = row.to_dict()
+                    for col in ['agencia', 'tipodoc', 'documento', 'codcliente', 'tipo_nc', 'aplicadoa', 'refmanual', 'totbruto', 'totneto', 'totalfinal']:
+                        head_dict.pop(col, None)
+                        
+                    head_dict['DOC_CODVEN'] = codvendedor_padded
+                    head_dict['DOC_RECARG'] = 0.00
+                    head_dict['DOC_OTROS'] = 0.00
+                    head_dict['DOC_IMPOTR'] = 0.00
+                    
+                    factor_ref = float(row.get('DOC_VALCA2') or 1.0)
+                    if factor_ref == 1.0 or factor_ref == 0.0:
+                        doc_date_str = pd.to_datetime(row.get('DOC_FECHA')).strftime('%Y-%m-%d') if pd.notna(row.get('DOC_FECHA')) else None
+                        if doc_date_str and doc_date_str in tasabcv_rates:
+                            factor_ref = tasabcv_rates[doc_date_str]
+                        else:
+                            factor_ref = 1.0000
+
+                    if 'DOC_VALCA2' in dpdoccli_cols:
+                        head_dict['DOC_VALCA2'] = factor_ref
+                    if 'DOC_VALCAM' in dpdoccli_cols:
+                        head_dict['DOC_VALCAM'] = factor_ref
+                        
+                    head_dict['DOC_NUMMEM'] = 0
+                    head_dict['DOC_FAVORI'] = 0
+                    head_dict['DOC_RECNUM'] = ''
+                    head_dict['DOC_CODTRA'] = '000001'
+                    head_dict['DOC_DESCCO'] = ''
+                    head_dict['DOC_NUMPAG'] = 1
+                    head_dict['DOC_FACAFE'] = inv_num_padded if inv_num_padded else ''
+                    head_dict['DOC_MTOCOM'] = 0.00
+                    head_dict['DOC_CBTNUM'] = ''
+                    head_dict['DOC_NUMPER'] = ''
+                    head_dict['DOC_GIRNUM'] = ''
+                    head_dict['DOC_TIPAFE'] = ''
+                    head_dict['DOC_INVMON'] = 0
+                    head_dict['DOC_CREREC'] = 0
+                    head_dict['DOC_NUMGTR'] = ''
+                    head_dict['DOC_PLAEXP'] = ''
+                    head_dict['DOC_EXPEXP'] = ''
+                    head_dict['DOC_SUCCLI'] = ''
+                    head_dict['DOC_NUMIMP'] = 0
+                    head_dict['DOC_ASODOC'] = ''
+                    head_dict['DOC_FILMAI'] = 0
+                    head_dict['DOC_MTOEXE'] = 0.00
+                    head_dict['DOC_TIPORG'] = ''
+                    head_dict['DOC_CODPER'] = ''
+                    head_dict['DOC_IVAREB'] = 0.00
+                    mto_iva = float(head_dict.get('DOC_MTOIVA') or 0.0)
+                    head_dict['DOC_IVABS'] = mto_iva
+                    head_dict['DOC_IVABAS'] = mto_iva
+                    head_dict['DOC_BASITF'] = 0.00
+                    
+                    # Calcular DOC_ESTADO: PA si total de la NC es igual al total de la FAC asociada, si no AC
+                    total_nc = float(row.get('totalfinal') or 0.0)
+                    doc_estado = 'AC'
+                    if inv_num_padded:
+                        try:
+                            query_fac_tot = "SELECT DOC_NETO FROM dpdoccli WHERE DOC_TIPDOC = 'FAV' AND DOC_NUMERO = :inv_num"
+                            res_fac_tot = conn_target.execute(text(query_fac_tot), {"inv_num": inv_num_padded}).first()
+                            if res_fac_tot:
+                                total_fac = float(res_fac_tot[0] or 0.0)
+                                if abs(total_nc - total_fac) < 0.01:
+                                    doc_estado = 'PA'
+                        except Exception as e:
+                            escribir_log(f"[ADVERTENCIA] Error obteniendo total de factura {inv_num_padded}: {e}")
+                    head_dict['DOC_ESTADO'] = doc_estado
+                    
+                    total_final = float(head_dict.get('DOC_NETO') or 0.0)
+                    if factor_ref > 0:
+                        head_dict['DOC_DI'] = total_final / factor_ref
+                    else:
+                        head_dict['DOC_DI'] = 0.00
+                    head_dict['DOC_MTOITF'] = 0.00
+                    head_dict['DOC_PORITF'] = 0.00
+                    
+                    headers_a_insertar.append(head_dict)
+                    
+                    for line in lineas_temp:
+                        for col in ['agencia', 'tipodoc', 'documento', 'devol_doc']:
+                            line.pop(col, None)
+                        detalles_a_insertar.append(line)
+                        
+                    cant_aceptados += 1
+                    escribir_log(f"ACEPTADO (N/C DEV) - Doc: {doc_codsuc}-{doc_numero} | Cliente: {codcliente} | Líneas: {len(lineas_temp)} | Estado: {doc_estado}", mostrar_pantalla=False)
+                    continue
+
+                else:
+                    # Es nota de crédito financiera / descuento
+                    mto_iva = float(row['DOC_MTOIVA'] or 0.0)
+                    por_iva = 16.00 if mto_iva > 0 else 0.00
+                    tip_iva = 'GN' if mto_iva > 0 else 'EX'
+                    
+                    notas_str = str(row.get('DOC_NOTAS', '') or '').strip().upper()
+                    if not notas_str:
+                        notas_str = "NOTA DE CREDITO"
+                    
+                    if inv_num:
+                        descri_cta = f"{notas_str} FACT. N° {inv_num.lstrip('0')}"
+                    else:
+                        descri_cta = notas_str
+                        
+                    det_cta = {
+                        'CCD_TIPDOC': doc_tipdoc,
+                        'CCD_NUMERO': doc_numero,
+                        'CCD_DESCRI': descri_cta[:60],
+                        'CCD_MONTO': float(row['DOC_BASNET'] or 0.0),
+                        'CCD_CODSUC': doc_codsuc,
+                        'CCD_TIPTRA': 'D',
+                        'CCD_TIPIVA': tip_iva,
+                        'CCD_PORIVA': por_iva,
+                        'CCD_CODCTA': settings.CRE_CODCTA,
+                        'CCD_ITEM': '0001',
+                        'CCD_CENCOS': row.get('DOC_CENCOS', '00000001'),
+                        'CCD_ACT': 1,
+                        'CCD_CTAEGR': settings.CRE_CODCTA,
+                        'CCD_DOCREF': '',
+                        'CCD_TIPCTA': 'C',
+                        'CCD_TOTAL': 0.00,
+                        'CCD_CTAMOD': '000000'
+                    }
+                    
+                    cuentas_a_insertar.append(det_cta)
+                    
+                    # Armar el encabezado de dpdoccli para la Nota de Crédito por Descuento
+                    head_dict = row.to_dict()
+                    for col in ['agencia', 'tipodoc', 'documento', 'codcliente', 'tipo_nc', 'aplicadoa', 'refmanual', 'totbruto', 'totneto', 'totalfinal', 'DOC_NOTAS']:
+                        head_dict.pop(col, None)
+                        
+                    head_dict['DOC_CODVEN'] = codvendedor_padded
+                    head_dict['DOC_RECARG'] = 0.00
+                    head_dict['DOC_OTROS'] = 0.00
+                    head_dict['DOC_IMPOTR'] = 0.00
+                    
+                    factor_ref = float(row.get('DOC_VALCA2') or 1.0)
+                    if factor_ref == 1.0 or factor_ref == 0.0:
+                        doc_date_str = pd.to_datetime(row.get('DOC_FECHA')).strftime('%Y-%m-%d') if pd.notna(row.get('DOC_FECHA')) else None
+                        if doc_date_str and doc_date_str in tasabcv_rates:
+                            factor_ref = tasabcv_rates[doc_date_str]
+                        else:
+                            factor_ref = 1.0000
+
+                    if 'DOC_VALCA2' in dpdoccli_cols:
+                        head_dict['DOC_VALCA2'] = factor_ref
+                    if 'DOC_VALCAM' in dpdoccli_cols:
+                        head_dict['DOC_VALCAM'] = factor_ref
+                        
+                    head_dict['DOC_NUMMEM'] = 0
+                    head_dict['DOC_FAVORI'] = 0
+                    head_dict['DOC_RECNUM'] = ''
+                    head_dict['DOC_CODTRA'] = '000001'
+                    head_dict['DOC_DESCCO'] = ''
+                    head_dict['DOC_NUMPAG'] = 1
+                    head_dict['DOC_FACAFE'] = inv_num_padded if inv_num_padded else ''
+                    head_dict['DOC_MTOCOM'] = 0.00
+                    head_dict['DOC_CBTNUM'] = ''
+                    head_dict['DOC_NUMPER'] = ''
+                    head_dict['DOC_GIRNUM'] = ''
+                    head_dict['DOC_TIPAFE'] = ''
+                    head_dict['DOC_INVMON'] = 0
+                    head_dict['DOC_CREREC'] = 0
+                    head_dict['DOC_NUMGTR'] = ''
+                    head_dict['DOC_PLAEXP'] = ''
+                    head_dict['DOC_EXPEXP'] = ''
+                    head_dict['DOC_SUCCLI'] = ''
+                    head_dict['DOC_NUMIMP'] = 0
+                    head_dict['DOC_ASODOC'] = ''
+                    head_dict['DOC_FILMAI'] = 0
+                    head_dict['DOC_MTOEXE'] = 0.00
+                    head_dict['DOC_TIPORG'] = ''
+                    head_dict['DOC_CODPER'] = ''
+                    head_dict['DOC_IVAREB'] = 0.00
+                    mto_iva = float(head_dict.get('DOC_MTOIVA') or 0.0)
+                    head_dict['DOC_IVABS'] = mto_iva
+                    head_dict['DOC_IVABAS'] = mto_iva
+                    head_dict['DOC_BASITF'] = 0.00
+                    
+                    # Calcular DOC_ESTADO: PA si total de la NC es igual al total de la FAC asociada, si no AC
+                    total_nc = float(row.get('totalfinal') or 0.0)
+                    doc_estado = 'AC'
+                    if inv_num_padded:
+                        try:
+                            query_fac_tot = "SELECT DOC_NETO FROM dpdoccli WHERE DOC_TIPDOC = 'FAV' AND DOC_NUMERO = :inv_num"
+                            res_fac_tot = conn_target.execute(text(query_fac_tot), {"inv_num": inv_num_padded}).first()
+                            if res_fac_tot:
+                                total_fac = float(res_fac_tot[0] or 0.0)
+                                if abs(total_nc - total_fac) < 0.01:
+                                    doc_estado = 'PA'
+                        except Exception as e:
+                            escribir_log(f"[ADVERTENCIA] Error obteniendo total de factura {inv_num_padded}: {e}")
+                    head_dict['DOC_ESTADO'] = doc_estado
+                    
+                    total_final = float(head_dict.get('DOC_NETO') or 0.0)
+                    if factor_ref > 0:
+                        head_dict['DOC_DI'] = total_final / factor_ref
+                    else:
+                        head_dict['DOC_DI'] = 0.00
+                    head_dict['DOC_MTOITF'] = 0.00
+                    head_dict['DOC_PORITF'] = 0.00
+                    
+                    headers_a_insertar.append(head_dict)
+                    cant_aceptados += 1
+                    escribir_log(f"ACEPTADO (N/C PPG) - Doc: {doc_codsuc}-{doc_numero} | Cliente: {codcliente} | Estado: {doc_estado}", mostrar_pantalla=False)
+                    continue
 
             detail_key = f"{str(agencia).strip()}|{str(tipodoc).strip()}|{str(documento).strip()}"
             df_doc_details = detalles_por_doc.get(detail_key)
@@ -865,6 +1703,8 @@ def migrar_facturas():
 
                 cant_aceptados += 1
                 escribir_log(f"ACEPTADO - Doc: {doc_codsuc}-{doc_numero} | Cliente: {codcliente} | Líneas: {len(lineas_temp)}", mostrar_pantalla=False)
+        
+        conn_target.close()
 
         if headers_a_insertar:
             headers_filtrados = []
@@ -894,20 +1734,63 @@ def migrar_facturas():
             
             with target.begin() as conn:
                 df_headers_insert.to_sql('dpdoccli', con=conn, if_exists='append', index=False, method='multi', chunksize=500)
-                df_detalles_insert.to_sql('dpmovinv', con=conn, if_exists='append', index=False, method='multi', chunksize=1000)
+                if not df_detalles_insert.empty:
+                    df_detalles_insert.to_sql('dpmovinv', con=conn, if_exists='append', index=False, method='multi', chunksize=1000)
+                
+                # Ejecutar actualizaciones de cantidad devuelta (MOV_EXPORT) en las facturas afectadas
+                if pending_updates:
+                    escribir_log(f"Actualizando cantidad devuelta (MOV_EXPORT) en {len(pending_updates)} renglones de facturas afectadas...")
+                    for upd in pending_updates:
+                        conn.execute(
+                            text("UPDATE dpmovinv SET MOV_EXPORT = MOV_EXPORT + :qty WHERE MOV_TIPDOC = 'FAV' AND MOV_DOCUME = :inv_doc AND MOV_ITEM = :inv_item"),
+                            {"qty": upd["qty_to_add"], "inv_doc": upd["inv_doc"], "inv_item": upd["inv_item"]}
+                        )
+
+            if cuentas_a_insertar:
+                cuentas_filtradas = []
+                for cta_item in cuentas_a_insertar:
+                    cta_item_sanitized = sanitizar_valores_dict({k.upper(): v for k, v in cta_item.items()}, dpdocclicta_col_types)
+                    cuentas_filtradas.append(cta_item_sanitized)
+                    
+                df_cuentas_insert = pd.DataFrame(cuentas_filtradas)
+                escribir_log(f"Insertando {len(df_cuentas_insert)} registros de cuentas en dpdocclicta...")
+                with target.begin() as conn:
+                    df_cuentas_insert.to_sql('dpdocclicta', con=conn, if_exists='append', index=False, method='multi', chunksize=500)
+
+            if retenciones_a_insertar:
+                real_dpdocclirti, dpdocclirti_col_types = obtener_columnas_y_tipos(target, 'dpdocclirti')
+                dpdocclirti_col_types = {k.upper(): v for k, v in dpdocclirti_col_types.items()}
+                
+                retenciones_filtradas = []
+                for ret_item in retenciones_a_insertar:
+                    ret_item_sanitized = sanitizar_valores_dict({k.upper(): v for k, v in ret_item.items()}, dpdocclirti_col_types)
+                    retenciones_filtradas.append(ret_item_sanitized)
+                    
+                df_retenciones_insert = pd.DataFrame(retenciones_filtradas)
+                
+                # Convertir fechas de manera segura
+                df_retenciones_insert['RTI_FECHA'] = safe_date_conversion(df_retenciones_insert['RTI_FECHA']).fillna(datetime.now().date())
+                if 'RTI_FCHDEC' in df_retenciones_insert.columns:
+                    df_retenciones_insert['RTI_FCHDEC'] = safe_date_conversion(df_retenciones_insert['RTI_FCHDEC']).fillna(df_retenciones_insert['RTI_FECHA'])
+                
+                escribir_log(f"Insertando {len(df_retenciones_insert)} registros de retenciones en dpdocclirti...")
+                with target.begin() as conn:
+                    df_retenciones_insert.to_sql('dpdocclirti', con=conn, if_exists='append', index=False, method='multi', chunksize=500)
 
             escribir_log("[OK] Migracion completada con exito en la base de datos.")
         else:
             escribir_log("No hay documentos válidos nuevos para migrar en este rango de fechas.")
 
         console.print("\n[bold green]=== RESUMEN MIGRACION ===[/]")
-        console.print(f"Facturas procesadas del origen: [bold]{len(df_header)}[/]")
-        console.print(f"Facturas ya existentes (omitidas): {cant_omitidos_duplicados}")
-        console.print(f"Facturas omitidas por Cliente no existente: {cant_omitidos_cliente}")
-        console.print(f"Facturas omitidas por Producto no existente: {cant_omitidos_producto}")
-        console.print(f"Facturas omitidas por no tener detalles: {cant_omitidos_sin_detalle}")
-        console.print(f"Facturas insertadas exitosamente: [bold green]{cant_aceptados}[/]")
-        console.print(f"Lineas de detalle insertadas: [bold green]{len(detalles_a_insertar)}[/]")
+        console.print(f"Documentos procesados del origen: [bold]{len(df_header)}[/]")
+        console.print(f"Documentos ya existentes (omitidos): {cant_omitidos_duplicados}")
+        console.print(f"Documentos omitidos por Cliente no existente: {cant_omitidos_cliente}")
+        console.print(f"Documentos omitidos por Producto no existente: {cant_omitidos_producto}")
+        console.print(f"Documentos omitidos por no tener detalles (FAC): {cant_omitidos_sin_detalle}")
+        console.print(f"Documentos insertados exitosamente: [bold green]{cant_aceptados}[/]")
+        console.print(f"Lineas de detalle insertadas (dpmovinv): [bold green]{len(detalles_a_insertar)}[/]")
+        console.print(f"Lineas de cuenta (N/D o N/C Desc) insertadas (dpdocclicta): [bold green]{len(cuentas_a_insertar)}[/]")
+        console.print(f"Retenciones de IVA insertadas (dpdocclirti): [bold green]{len(retenciones_a_insertar)}[/]")
         
         console.print(f"Clientes creados: [bold]{len(clientes_creados)}[/]")
         if clientes_creados:

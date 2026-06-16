@@ -5,3 +5,4 @@ mysql-connector-python
 python-dotenv
 rich
 pyinstaller
+cryptography

@@ -18,8 +18,18 @@ def run_migration():
     console.print(f"[bold green]   Migrar datos de {origen} a {destino}[/]")
     console.print(f"[bold yellow]=======================================================[/]\n")
     
-    # 2. Probar conexiones
+    # 2. Validar que la configuración esté cargada
+    if not settings.SOURCE_DB.get("host") or not settings.TARGET_DB.get("host"):
+        console.print("[bold red]Error: No se pudo cargar la configuración del archivo .env.[/]")
+        console.print("[bold yellow]Por favor, verifique lo siguiente en la carpeta del equipo donde ejecuta el migrador:[/]")
+        console.print("  1. Asegúrese de que exista un archivo llamado exactamente [bold].env[/] (debe llamarse así, sin extensión .txt ni nombres adicionales).")
+        console.print("  2. Si tiene archivos como [bold].env fulltime[/] o [bold].env mlplas[/] en esa carpeta, [bold]cópielo o renómbrelo como .env[/].")
+        console.print("  3. Abra el archivo [bold].env[/] y asegúrese de que variables como [bold]SOURCE_HOST[/] y [bold]TARGET_HOST[/] estén definidas con las direcciones de sus servidores MySQL (ej: localhost, 127.0.0.1 o la IP correspondiente).")
+        return
+
+    # 3. Probar conexiones
     console.print("[bold cyan]Probando conexiones a las bases de datos...[/]")
+
     try:
         source_engine = get_source_engine()
         with source_engine.connect() as conn:
@@ -51,16 +61,21 @@ def run_migration():
     if origen.strip().upper() == "PSKLOUD" and destino.strip().upper() == "ADAPTAPRO":
         while True:
             console.print("\n[bold yellow]=== Menú de Migración (PSKLOUD a AdaptaPro) ===[/]")
-            if settings.MigMaeDes:
-                console.print("  [bold green]1-[/] Migrar desde Adaptapro Maestros")
-            else:
-                console.print("  [dim]1- Migrar desde Adaptapro Maestros (Deshabilitado en .env)[/]")
+            console.print("  [bold green]1-[/] Migración automática")
             console.print("  [bold green]2-[/] Migrar Facturas")
-            console.print("  [bold red]3-[/] Salir")
+            if settings.MigMaeDes:
+                console.print("  [bold green]3-[/] Migrar desde Adaptapro Maestros")
+            else:
+                console.print("  [dim]3- Migrar desde Adaptapro Maestros (Deshabilitado en .env)[/]")
+            console.print("  [bold red]4-[/] Salir")
             
-            opcion = Prompt.ask("\nSeleccione una opción", choices=["1", "2", "3"], default="2")
+            opcion = Prompt.ask("\nSeleccione una opción", choices=["1", "2", "3", "4"], default="1")
             
             if opcion == "1":
+                ps_to_ad_migrar(auto=True)
+            elif opcion == "2":
+                ps_to_ad_migrar(auto=False)
+            elif opcion == "3":
                 if not settings.MigMaeDes:
                     console.print("[bold red]Opción deshabilitada. Defina MigMaeDes=true en el archivo .env para habilitarla.[/]")
                     continue
@@ -68,14 +83,25 @@ def run_migration():
                 # Migrar maestros desde destino (AdaptaPro) a origen (PSKLOUD)
                 from src.extractors.ps_to_ad import migrar_maestros_desde_adaptapro
                 migrar_maestros_desde_adaptapro(source_engine, target_engine)
-            elif opcion == "2":
-                ps_to_ad_migrar()
-                break
-            elif opcion == "3":
+            elif opcion == "4":
                 console.print("[yellow]Saliendo del migrador...[/]")
                 break
     elif origen.strip().upper() == "ADAPTAPRO" and destino.strip().upper() == "PSKLOUD":
-        ad_to_ps_migrar()
+        while True:
+            console.print("\n[bold yellow]=== Menú de Migración (AdaptaPro a PSKLOUD) ===[/]")
+            console.print("  [bold green]1-[/] Migración automática")
+            console.print("  [bold green]2-[/] Migrar Facturas")
+            console.print("  [bold red]3-[/] Salir")
+            
+            opcion = Prompt.ask("\nSeleccione una opción", choices=["1", "2", "3"], default="1")
+            
+            if opcion == "1":
+                ad_to_ps_migrar(auto=True)
+            elif opcion == "2":
+                ad_to_ps_migrar(auto=False)
+            elif opcion == "3":
+                console.print("[yellow]Saliendo del migrador...[/]")
+                break
     else:
         console.print(f"[bold red]Configuración de migración no soportada o inválida: {origen} -> {destino}[/]")
 

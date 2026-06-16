@@ -20,14 +20,27 @@ def patched_parse_server_version(self, val):
 MySQLDialect._parse_server_version = patched_parse_server_version
 
 
+def parse_version(v_str):
+    try:
+        clean_str = ''.join(c if c.isdigit() or c == '.' else '' for c in str(v_str))
+        parts = [int(x) for x in clean_str.split('.') if x]
+        return tuple(parts)
+    except Exception:
+        return (0, 0, 0)
+
+
 def get_source_engine():
     charset = settings.SOURCE_DB.get("charset", "utf8")
+    # Usamos mysql+pymysql por defecto para evitar problemas en ejecutables compilados con PyInstaller
+    driver = "mysql+pymysql"
+        
     return create_engine(
-        f"mysql+pymysql://{settings.SOURCE_DB['user']}:{settings.SOURCE_DB['password']}@"
+        f"{driver}://{settings.SOURCE_DB['user']}:{settings.SOURCE_DB['password']}@"
         f"{settings.SOURCE_DB['host']}:{settings.SOURCE_DB['port']}/{settings.SOURCE_DB['database']}?charset={charset}",
         pool_pre_ping=True,
         echo=False
     )
+
 
 def get_target_engine():
     port = settings.TARGET_DB.get("port", 3306)
@@ -41,8 +54,11 @@ def get_target_engine():
     else:
         # MySQL
         charset = settings.TARGET_DB.get("charset", "utf8")
+        # Usamos mysql+pymysql por defecto para evitar problemas en ejecutables compilados con PyInstaller
+        driver = "mysql+pymysql"
+            
         return create_engine(
-            f"mysql+pymysql://{settings.TARGET_DB['user']}:{settings.TARGET_DB['password']}@"
+            f"{driver}://{settings.TARGET_DB['user']}:{settings.TARGET_DB['password']}@"
             f"{settings.TARGET_DB['host']}:{port}/{settings.TARGET_DB['database']}?charset={charset}",
             pool_pre_ping=True
         )

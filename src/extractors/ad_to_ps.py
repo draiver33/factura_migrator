@@ -160,7 +160,9 @@ def migrar_cliente_faltante(source, target, codcliente):
             dpclientes_real = 'dpclientes'
 
         cols_interest = [
-            'CLI_CODIGO', 'CLI_NOMBRE', 'CLI_RIF', 'CLI_DIR1', 'CLI_DIR2', 'CLI_DIR3', 'CLI_DIR4',
+            'CLI_CODIGO', 'CLI_NOMBRE', 'CLI_RIF',
+            'CLI_DIR1', 'CLI_DIR2', 'CLI_DIR3', 'CLI_DIR4',
+            'CLI_DIRE1', 'CLI_DIRE2', 'CLI_DIRE3',
             'CLI_AREA', 'CLI_TEL1', 'CLI_FECHA', 'CLI_LIMITE', 'CLI_DIAS', 'CLI_CODVEN',
             'CLI_CONDIC', 'CLI_NIT', 'CLI_CONTRI', 'CLI_EMAIL', 'CLI_SITUAC', 'CLI_TIPPER',
             'CLI_RESIDE', 'CLI_CODMON', 'CLI_CONESP'
@@ -206,22 +208,29 @@ def migrar_cliente_faltante(source, target, codcliente):
             
         row = df_src_client.iloc[0]
         
-        dir1 = str(row['CLI_DIR1'] or '').strip()
-        dir2 = str(row['CLI_DIR2'] or '').strip()
-        dir3 = str(row['CLI_DIR3'] or '').strip()
-        dir4 = str(row['CLI_DIR4'] or '').strip()
+        # Dirección Fiscal: Usar CLI_DIR1-4, y usar CLI_DIRE1-3 como fallback
+        dir1 = str(row.get('CLI_DIR1') or row.get('CLI_DIRE1') or '').strip()
+        dir2 = str(row.get('CLI_DIR2') or row.get('CLI_DIRE2') or '').strip()
+        dir3 = str(row.get('CLI_DIR3') or row.get('CLI_DIRE3') or '').strip()
+        dir4 = str(row.get('CLI_DIR4') or '').strip()
         direccion_completa = f"{dir1} {dir2} {dir3} {dir4}".strip()[0:200]
         
         area = str(row['CLI_AREA'] or '').strip()
         tel1 = str(row['CLI_TEL1'] or '').strip()
         telefonos_completo = f"{area}-{tel1}".strip()[0:150]
         
-        cli_status = 2 if str(row['CLI_SITUAC']).upper() == 'ACTIVO' else 0
-        cli_credito = 'S' if str(row['CLI_CONDIC']).upper() == 'CREDITO' else 'N'
+        cli_status = 2 if (pd.notna(row['CLI_SITUAC']) and str(row['CLI_SITUAC']).upper() == 'ACTIVO') else 1
+        cli_credito = 'S' if (pd.isna(row['CLI_CONDIC']) or str(row['CLI_CONDIC']).strip() == '' or str(row['CLI_CONDIC']).upper() == 'CREDITO') else 'N'
         cli_conesp = 1 if row['CLI_CONESP'] == 'S' else 0
         cli_reside = 1 if row['CLI_RESIDE'] == 'S' else 0
         cli_tipper = 1 if row['CLI_TIPPER'] == 'J' else 0
         cli_formafis = 2 if row['CLI_CONTRI'] == 'N' else 1
+        cli_dias = int(row['CLI_DIAS']) if (pd.notna(row['CLI_DIAS']) and str(row['CLI_DIAS']).strip() != '' and int(row['CLI_DIAS']) > 0) else 7
+        # Dirección de Envío: Usar CLI_DIRE1-3, y usar CLI_DIR1-3 como fallback
+        dire1 = str(row.get('CLI_DIRE1') or row.get('CLI_DIR1') or '').strip()
+        dire2 = str(row.get('CLI_DIRE2') or row.get('CLI_DIR2') or '').strip()
+        dire3 = str(row.get('CLI_DIRE3') or row.get('CLI_DIR3') or '').strip()
+        direc_envio_completa = f"{dire1} {dire2} {dire3}".strip()
         
         cli_fecha = None
         if pd.notna(row['CLI_FECHA']):
@@ -243,7 +252,7 @@ def migrar_cliente_faltante(source, target, codcliente):
             "telefonos": telefonos_completo,
             "fecha": cli_fecha if cli_fecha else datetime.now().date(),
             "limite": float(row['CLI_LIMITE']) if pd.notna(row['CLI_LIMITE']) else 0.0,
-            "dias": int(row['CLI_DIAS']) if pd.notna(row['CLI_DIAS']) else 0,
+            "dias": cli_dias,
             "status": cli_status,
             "credito": cli_credito,
             "email": str(row['CLI_EMAIL']).strip()[0:255] if pd.notna(row['CLI_EMAIL']) else "",
@@ -253,7 +262,11 @@ def migrar_cliente_faltante(source, target, codcliente):
             "domiciliado": cli_reside,
             "tipopersona": cli_tipper,
             "formafis": cli_formafis,
-            "excentomora": 0
+            "excentomora": 0,
+            "direcenvio": direc_envio_completa,
+            "precio": 1.0,
+            "sector": "01",
+            "tipo": "01"
         }
         
         with target.connect() as conn:
@@ -611,7 +624,7 @@ def migrar_producto_faltante(source, target, cod_producto):
         escribir_log(traceback.format_exc(), mostrar_pantalla=False)
         return False
 
-def migrar_facturas():
+def migrar_facturas(auto=False):
     console.print(f"[bold cyan]=== Migrar datos de {SISTEMA_ORIGEN} a {SISTEMA_DESTINO} ===[/]")
     console.print(f"[bold cyan]=== Empresa: {settings.COMPANY_FULL_NAME} (RIF: {settings.COMPANY_RIF}) ===[/]")
     
@@ -619,29 +632,61 @@ def migrar_facturas():
     productos_creados = []
     vendedores_creados = []
 
-    from datetime import timedelta
-    yesterday = datetime.now() - timedelta(days=1)
-    yesterday_str = yesterday.strftime("%d/%m/%Y")
+    next_control = None
+    fecha_desde_str = None
+    fecha_hasta_str = None
 
-    fecha_desde_str = Prompt.ask("Fecha desde (DD/MM/YYYY)", default=yesterday_str)
-    fecha_hasta_str = Prompt.ask("Fecha hasta (DD/MM/YYYY)", default=yesterday_str)
+    if not auto:
+        from datetime import timedelta
+        yesterday = datetime.now() - timedelta(days=1)
+        yesterday_str = yesterday.strftime("%d/%m/%Y")
 
-    fecha_desde_str = normalizar_fecha(fecha_desde_str)
-    fecha_hasta_str = normalizar_fecha(fecha_hasta_str)
+        fecha_desde_str = Prompt.ask("Fecha desde (DD/MM/YYYY)", default=yesterday_str)
+        fecha_hasta_str = Prompt.ask("Fecha hasta (DD/MM/YYYY)", default=yesterday_str)
+
+        fecha_desde_str = normalizar_fecha(fecha_desde_str)
+        fecha_hasta_str = normalizar_fecha(fecha_hasta_str)
 
     doc_num_opt = None
-    if settings.TEST_SINGLE_DOC:
+    if not auto and settings.TEST_SINGLE_DOC:
         doc_input = Prompt.ask("Documento a migrar (opcional, sin ceros)", default="")
         if doc_input.strip():
             doc_num_opt = doc_input.strip().lstrip('0')
 
-
-    console.print(f"[bold green][MIGRANDO] Migrando desde {fecha_desde_str} hasta {fecha_hasta_str}[/]")
-    escribir_log(f"Iniciando proceso de migracion para {settings.COMPANY_FULL_NAME} (RIF: {settings.COMPANY_RIF}) de {fecha_desde_str} a {fecha_hasta_str}")
+    if not auto:
+        console.print(f"[bold green][MIGRANDO] Migrando desde {fecha_desde_str} hasta {fecha_hasta_str}[/]")
+        escribir_log(f"Iniciando proceso de migracion para {settings.COMPANY_FULL_NAME} (RIF: {settings.COMPANY_RIF}) de {fecha_desde_str} a {fecha_hasta_str}")
+    else:
+        console.print(f"[bold green][MIGRANDO AUTOMÁTICO] Iniciando migración automática...[/]")
 
     try:
         source = get_source_engine()
         target = get_target_engine()
+
+        if auto:
+            console.print("[bold cyan]Buscando último número de control en PSKLOUD...[/]")
+            max_control = 0
+            try:
+                with target.connect() as conn:
+                    res = conn.execute(text("SELECT orden FROM operti WHERE tipodoc IN ('ESP', 'FAC', 'N/C', 'N/D') AND orden IS NOT NULL AND orden != ''")).fetchall()
+                    ordens = []
+                    for r in res:
+                        val = r[0]
+                        if isinstance(val, bytes):
+                            val = val.decode('utf-8', errors='ignore')
+                        val_str = str(val).strip()
+                        digits = ''.join(c for c in val_str if c.isdigit())
+                        if digits:
+                            ordens.append(int(digits))
+                    if ordens:
+                        max_control = max(ordens)
+            except Exception as e:
+                escribir_log(f"[WARNING] Error al buscar el último control en PSKLOUD: {e}")
+                console.print(f"[yellow]Advertencia: No se pudo obtener el último control de la base de datos de destino ({e}). Se asumirá control inicial 0.[/]")
+            
+            next_control = max_control + 1
+            console.print(f"[bold green]Último control en PSKLOUD: {max_control}. Próximo a migrar: {next_control}[/]")
+            escribir_log(f"Iniciando proceso de migracion automatica para {settings.COMPANY_FULL_NAME} (RIF: {settings.COMPANY_RIF}) desde control {next_control}")
         
         clientes_set, productos_set, documentos_set, grupos_set, vendedores_set = cargar_catalogos_destino(target)
 
@@ -729,10 +774,18 @@ def migrar_facturas():
             expr_factorreferencial_final = expr_factorreferencial
             
         expr_doc_facafe = "RIGHT(DOC_FACAFE, 8)" if "doc_facafe" in dpdoccli_cols else "''"
-        expr_doc_cxc = "DOC_CXC" if "doc_cxc" in dpdoccli_cols else "0"
+        expr_doc_cxc = "DOC_cxc" if "doc_cxc" in dpdoccli_cols else "0"
         expr_doc_hora = "LEFT(DOC_HORA, 5)" if "doc_hora" in dpdoccli_cols else "'00:00'"
         expr_doc_ampm = "IF(CAST(LEFT(DOC_HORA, 2) AS UNSIGNED)>11, 2, 1)" if "doc_hora" in dpdoccli_cols else "1"
         expr_fechayhora = "CONCAT(DOC_FECHA, ' ', DOC_HORA)" if all(c in dpdoccli_cols for c in ["doc_fecha", "doc_hora"]) else expr_doc_fecha
+        expr_doc_dcto = "DOC_DCTO" if "doc_dcto" in dpdoccli_cols else "0.00"
+
+        if auto:
+            where_clause_header = f"WHERE DOC_TIPDOC IN ('FAV') AND DOC_TIPTRA='D' AND CAST({expr_doc_numfis} AS UNSIGNED) >= :next_control"
+            where_clause_details = f"WHERE CAST({expr_doc_numfis} AS UNSIGNED) >= :next_control AND DOC_TIPDOC='FAV' AND MOV_INVACT=1"
+        else:
+            where_clause_header = "WHERE DOC_TIPDOC IN ('FAV') AND DOC_TIPTRA='D' AND DOC_FECHA>=:fecha_desde AND DOC_FECHA<=:fecha_hasta"
+            where_clause_details = "WHERE DOC_FECHA>=:fecha_desde AND DOC_FECHA<=:fecha_hasta AND DOC_TIPDOC='FAV' AND MOV_INVACT=1"
 
         # Query 1 para cabeceras de facturas de espera
         query_header = f"""
@@ -786,15 +839,13 @@ def migrar_facturas():
                 {expr_doc_cxc} dbcr,
                 {expr_doc_hora} horadocum,
                 {expr_doc_ampm} ampm,
+                {expr_doc_dcto} doc_dcto,
                 {expr_doc_basnet} baseimpo1,
                 {expr_fechayhora} fechayhora
             FROM {dpdoccli_real} 
             INNER JOIN {dpclientes_real} ON {expr_doc_codigo}=CLI_CODIGO
             {join_tasabcv}
-            WHERE DOC_TIPDOC IN ('FAV') 
-              AND DOC_TIPTRA='D' 
-              AND DOC_FECHA>=:fecha_desde 
-              AND DOC_FECHA<=:fecha_hasta
+            {where_clause_header}
         """
         if doc_num_opt:
             query_header += "\n              AND TRIM(LEADING '0' FROM DOC_NUMERO) = :doc_num"
@@ -822,6 +873,7 @@ def migrar_facturas():
             expr_tipoprecio_det = "1"
             
         expr_mov_undmed = "MOV_UNDMED" if "mov_undmed" in dpmovinv_cols else "''"
+        expr_mov_hora = "MOV_HORA" if "mov_hora" in dpmovinv_cols else ("MOV_ITEM" if "mov_item" in dpmovinv_cols else expr_mov_codigo)
 
         # Query 2 para detalles
         query_details_bulk = f"""
@@ -889,17 +941,17 @@ def migrar_facturas():
                                AND MOV_DOCUME=DOC_NUMERO 
                                AND DOC_TIPTRA='D' 
             INNER JOIN {dpinv_real} ON {expr_mov_codigo}=INV_CODIGO 
-            WHERE DOC_FECHA>=:fecha_desde 
-              AND DOC_FECHA<=:fecha_hasta 
-              AND DOC_TIPDOC='FAV' 
-              AND MOV_INVACT=1
+            {where_clause_details}
         """
         if doc_num_opt:
             query_details_bulk += "\n              AND TRIM(LEADING '0' FROM DOC_NUMERO) = :doc_num"
-        query_details_bulk += f"\n            ORDER BY DOC_FECHA, DOC_NUMERO, {expr_mov_codigo}"
+        query_details_bulk += f"\n            ORDER BY DOC_FECHA, DOC_NUMERO, {expr_mov_hora}"
 
         escribir_log("Leyendo documentos de venta desde Adaptapro (origen)...")
-        query_params = {"fecha_desde": fecha_desde_str, "fecha_hasta": fecha_hasta_str}
+        if auto:
+            query_params = {"next_control": next_control}
+        else:
+            query_params = {"fecha_desde": fecha_desde_str, "fecha_hasta": fecha_hasta_str}
         if doc_num_opt:
             query_params["doc_num"] = doc_num_opt
 
@@ -910,7 +962,10 @@ def migrar_facturas():
         )
 
         if df_header.empty:
-            escribir_log("No se encontraron documentos en el rango de fechas seleccionado.")
+            if auto:
+                escribir_log(f"No se encontraron documentos nuevos desde el control {next_control} en adelante.")
+            else:
+                escribir_log("No se encontraron documentos en el rango de fechas seleccionado.")
             return
 
         escribir_log(f"-> Se encontraron {len(df_header)} documentos en origen.")
@@ -1014,6 +1069,53 @@ def migrar_facturas():
                 
                 # Convertir llaves a minúsculas
                 det_dict_lower = {k.lower(): v for k, v in det_dict.items()}
+
+                # LÓGICA DE AJUSTE DE PRECIO Y DESCUENTO UNITARIO PROPORCIONAL
+                # Obtener descuento general de la cabecera (en porcentaje)
+                dsctoprc_general = float(row.get('doc_dcto') or 0.0)
+                
+                # Cantidad
+                cantidad = float(det_dict_lower.get('cantidad') or 0.0)
+                # El bruto original de la línea en Adaptapro (ya viene como montoneto de la consulta query_details_bulk)
+                bruto_linea = float(det_dict_lower.get('montoneto') or 0.0)
+                
+                if cantidad > 0:
+                    # Recalcular el preciounit bruto real
+                    preciounit = bruto_linea / cantidad
+                    det_dict_lower['preciounit'] = preciounit
+                    det_dict_lower['preciooriginal'] = preciounit
+                    
+                    if dsctoprc_general > 0:
+                        # Rellenar campos de descuento en opermv
+                        dsctounit = preciounit * (dsctoprc_general / 100.0)
+                        preciofin = preciounit - dsctounit
+                        
+                        det_dict_lower['dsctoprc'] = dsctoprc_general
+                        det_dict_lower['dsctounit'] = dsctounit
+                        det_dict_lower['preciofin'] = preciofin
+                        
+                        # Recalcular montoneto con descuento unitario
+                        montoneto_con_dcto = preciofin * cantidad
+                        det_dict_lower['montoneto'] = montoneto_con_dcto
+                        det_dict_lower['baseimpo1'] = montoneto_con_dcto
+                        
+                        # Recalcular impuesto1 e impuesto unitario sobre el neto
+                        timpueprc = float(det_dict_lower.get('timpueprc') or 0.0)
+                        impuesto1 = montoneto_con_dcto * (timpueprc / 100.0)
+                        det_dict_lower['impuesto1'] = impuesto1
+                        det_dict_lower['montototal'] = montoneto_con_dcto + impuesto1
+                    else:
+                        # Si no hay descuento general
+                        det_dict_lower['dsctoprc'] = 0.0
+                        det_dict_lower['dsctounit'] = 0.0
+                        det_dict_lower['preciofin'] = preciounit
+                        det_dict_lower['montoneto'] = bruto_linea
+                        det_dict_lower['baseimpo1'] = bruto_linea
+                        
+                        timpueprc = float(det_dict_lower.get('timpueprc') or 0.0)
+                        impuesto1 = bruto_linea * (timpueprc / 100.0)
+                        det_dict_lower['impuesto1'] = impuesto1
+                        det_dict_lower['montototal'] = bruto_linea + impuesto1
                 
                 # Asignar campos adicionales de opermv requeridos por PSKLOUD
                 det_dict_lower['clasifica'] = 0
@@ -1034,6 +1136,25 @@ def migrar_facturas():
             if factura_valida:
                 head_dict = row.to_dict()
                 head_dict_lower = {k.lower(): v for k, v in head_dict.items()}
+
+                # Consolidar totales calculados de las líneas de detalle
+                suma_brutos = sum(float(l['preciounit']) * float(l['cantidad']) for l in lineas_temp)
+                suma_netos = sum(float(l['montoneto']) for l in lineas_temp)
+                suma_descuentos = suma_brutos - suma_netos
+                suma_impuestos = sum(float(l['impuesto1']) for l in lineas_temp)
+                total_final = suma_netos + suma_impuestos
+
+                # Forzar estos totales calculados de manera precisa en la cabecera
+                head_dict_lower['totbruto'] = suma_brutos
+                head_dict_lower['totneto'] = suma_netos
+                head_dict_lower['totdescuen'] = suma_descuentos
+                head_dict_lower['dsctolinea'] = suma_descuentos
+                head_dict_lower['totalfinal'] = total_final
+                head_dict_lower['totimpuest'] = suma_impuestos
+                head_dict_lower['impuesto1'] = suma_impuestos
+                head_dict_lower['impuesto2'] = suma_impuestos
+                head_dict_lower['baseimpo1'] = suma_netos
+                head_dict_lower['sinimpuest'] = suma_brutos
                 
                 # Configurar defaults específicos para operti según el registro de referencia
                 default_operti_values = {

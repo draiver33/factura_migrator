@@ -1,9 +1,25 @@
 from dotenv import load_dotenv
 import os
+import sys
 from pathlib import Path
 
 # Cargar .env
-env_path = Path(__file__).parent.parent / ".env"
+# Priorizar la ruta al lado del ejecutable si es una versión empaquetada
+if getattr(sys, 'frozen', False):
+    base_dir = Path(sys.executable).parent
+else:
+    base_dir = Path(__file__).parent.parent
+
+env_path = base_dir / ".env"
+
+# Si no existe al lado del ejecutable, buscar en el directorio de trabajo actual
+if not env_path.exists():
+    env_path = Path(os.getcwd()) / ".env"
+
+# Como último recurso si está compilado, usar el .env empaquetado en _MEIPASS
+if not env_path.exists() and getattr(sys, 'frozen', False) and hasattr(sys, '_MEIPASS'):
+    env_path = Path(sys._MEIPASS) / ".env"
+
 try:
     load_dotenv(dotenv_path=env_path, encoding="utf-8")
 except UnicodeDecodeError:
@@ -37,5 +53,12 @@ class Settings:
     SISTEMA_DESTINO = os.getenv("SISTEMA_DESTINO", "Adaptapro")
     MigMaeDes = os.getenv("MigMaeDes", "false").strip().lower() == "true"
     TEST_SINGLE_DOC = os.getenv("TEST_SINGLE_DOC", "false").strip().lower() == "true"
+    MIGRATE_RETENCIONES_IVA_VENTAS = os.getenv("MIGRATE_RETENCIONES_IVA_VENTAS", "false").strip().lower() == "true"
+    DEB_CODCTA = os.getenv("DEB_CODCTA", "49140")
+    CRE_CODCTA = os.getenv("CRE_CODCTA", "69195")
+    
+    # Versiones de MySQL para selección dinámica de driver
+    SOURCE_MYSQL_VERSION = os.getenv("SOURCE_MYSQL_VERSION", "4.1.22")
+    TARGET_MYSQL_VERSION = os.getenv("TARGET_MYSQL_VERSION", "5.5.62")
 
 settings = Settings()
