@@ -69,22 +69,10 @@ def cargar_catalogos_destino(target):
 def migrar_cliente_faltante(source, target, codcliente):
     """
     Busca un cliente en la tabla cliempre de PSKLOUD (source),
-    lo mapea e inserta en la tabla dpclientes de AdaptaPro (target).
-    Retorna el nombre si la migración fue exitosa, False en caso contrario.
+    lo mapea e inserta o actualiza en la tabla dpclientes de AdaptaPro (target).
+    Retorna el nombre si la migración/actualización fue exitosa, False en caso contrario.
     """
-    try:
-        with target.connect() as conn:
-            res_exists = conn.execute(
-                text("SELECT CLI_CODIGO FROM dpclientes WHERE CLI_CODIGO = :codigo"),
-                {"codigo": str(codcliente).strip()}
-            ).first()
-            if res_exists:
-                escribir_log(f"[INFO] El cliente {codcliente} ya existe en {SISTEMA_DESTINO}.", mostrar_pantalla=False)
-                return 'Existente'
-    except Exception as e:
-        escribir_log(f"[ADVERTENCIA] Error al verificar existencia del cliente {codcliente}: {e}", mostrar_pantalla=False)
-
-    escribir_log(f"El cliente {codcliente} no existe en {SISTEMA_DESTINO}. Buscando en {SISTEMA_ORIGEN}...")
+    escribir_log(f"Procesando cliente {codcliente}: Buscando en {SISTEMA_ORIGEN}...")
     
     query_src_client = """
         SELECT 
@@ -159,7 +147,7 @@ def migrar_cliente_faltante(source, target, codcliente):
             "CLI_DIAS": int(row['dias']) if pd.notna(row['dias']) else 0,
             "CLI_OBS1": "", "CLI_OBS2": "",
             "CLI_CATEGO": "1",
-            "CLI_CODVEN": str(row['vendedor']).strip()[0:6] if pd.notna(row['vendedor']) else "",
+            "CLI_CODVEN": str(row['vendedor']).strip().zfill(6) if pd.notna(row['vendedor']) and str(row['vendedor']).strip() else "000001",
             "CLI_CONDIC": "CREDITO" if str(row['credito']).strip().upper() == 'S' else "CONTADO",
             "CLI_FECHA": cli_fecha,
             "CLI_NIT": str(row['nronit']).strip()[0:15] if pd.notna(row['nronit']) else "",
@@ -201,16 +189,43 @@ def migrar_cliente_faltante(source, target, codcliente):
             if k.upper() in dpclientes_cols
         }
 
-        df_new_client = pd.DataFrame([new_client_data_filtered])
-        
-        with target.begin() as conn:
-            df_new_client.to_sql('dpclientes', con=conn, if_exists='append', index=False)
+        res_exists = None
+        try:
+            with target.connect() as conn:
+                res_exists = conn.execute(
+                    text("SELECT CLI_CODIGO FROM dpclientes WHERE CLI_CODIGO = :codigo"),
+                    {"codigo": str(codcliente).strip()}
+                ).first()
+        except Exception as e:
+            escribir_log(f"[ADVERTENCIA] Error al verificar existencia del cliente {codcliente} en destino: {e}", mostrar_pantalla=False)
+
+        if res_exists:
+            set_clauses = []
+            update_params = {}
+            for k, v in new_client_data_filtered.items():
+                if k.upper() != 'CLI_CODIGO':
+                    set_clauses.append(f"`{k}` = :{k}")
+                    update_params[k] = v
+            update_params['CLI_CODIGO'] = new_client_data_filtered['CLI_CODIGO']
             
-        escribir_log(f"[OK] Cliente {codcliente} - {new_client_data['CLI_NOMBRE']} migrado y creado con exito en {SISTEMA_DESTINO}.")
-        return new_client_data['CLI_NOMBRE']
+            update_query = f"""
+                UPDATE dpclientes
+                SET {', '.join(set_clauses)}
+                WHERE CLI_CODIGO = :CLI_CODIGO
+            """
+            with target.begin() as conn:
+                conn.execute(text(update_query), update_params)
+            escribir_log(f"[OK] Cliente {codcliente} - {new_client_data['CLI_NOMBRE']} ya existia y fue actualizado con exito en {SISTEMA_DESTINO}.")
+            return 'Actualizado'
+        else:
+            df_new_client = pd.DataFrame([new_client_data_filtered])
+            with target.begin() as conn:
+                df_new_client.to_sql('dpclientes', con=conn, if_exists='append', index=False)
+            escribir_log(f"[OK] Cliente {codcliente} - {new_client_data['CLI_NOMBRE']} migrado y creado con exito en {SISTEMA_DESTINO}.")
+            return new_client_data['CLI_NOMBRE']
         
     except Exception as e:
-        escribir_log(f"[ERROR] Error al migrar el cliente {codcliente} al vuelo: {e}")
+        escribir_log(f"[ERROR] Error al migrar/actualizar el cliente {codcliente} al vuelo: {e}")
         import traceback
         escribir_log(traceback.format_exc(), mostrar_pantalla=False)
         return False
@@ -218,24 +233,12 @@ def migrar_cliente_faltante(source, target, codcliente):
 def migrar_vendedor_faltante(source, target, codvendedor):
     """
     Busca un vendedor en la tabla listvend de PSKLOUD (source),
-    lo mapea e inserta en la tabla dpvendedor de AdaptaPro (target).
-    Retorna el nombre si la migración fue exitosa, False en caso contrario.
+    lo mapea e inserta o actualiza en la tabla dpvendedor de AdaptaPro (target).
+    Retorna el nombre si la migración/actualización fue exitosa, False en caso contrario.
     """
     cod_padded = str(codvendedor).strip().zfill(6)
-    escribir_log(f"El vendedor {cod_padded} no existe en {SISTEMA_DESTINO}. Buscando en {SISTEMA_ORIGEN}...")
+    escribir_log(f"Procesando vendedor {cod_padded}: Buscando en {SISTEMA_ORIGEN}...")
     
-    try:
-        with target.connect() as conn:
-            res_exists = conn.execute(
-                text("SELECT VEN_CODIGO FROM dpvendedor WHERE VEN_CODIGO = :codigo"),
-                {"codigo": cod_padded}
-            ).first()
-            if res_exists:
-                escribir_log(f"[INFO] El vendedor {cod_padded} ya existe en {SISTEMA_DESTINO}.", mostrar_pantalla=False)
-                return 'Existente'
-    except Exception as e:
-        escribir_log(f"[ADVERTENCIA] Error al verificar existencia del vendedor {cod_padded}: {e}", mostrar_pantalla=False)
-
     query_src_vend = """
         SELECT codigo, nombre, direccion, comision, cedula, telefonos, telefono_movil, cobranza, email, fecha
         FROM listvend
@@ -289,16 +292,43 @@ def migrar_vendedor_faltante(source, target, codvendedor):
             if k.upper() in dpvendedor_cols
         }
         
-        df_new_vendedor = pd.DataFrame([new_vendedor_filtered])
-        
-        with target.begin() as conn:
-            df_new_vendedor.to_sql('dpvendedor', con=conn, if_exists='append', index=False)
+        res_exists = None
+        try:
+            with target.connect() as conn:
+                res_exists = conn.execute(
+                    text("SELECT VEN_CODIGO FROM dpvendedor WHERE VEN_CODIGO = :codigo"),
+                    {"codigo": cod_padded}
+                ).first()
+        except Exception as e:
+            escribir_log(f"[ADVERTENCIA] Error al verificar existencia del vendedor {cod_padded} en destino: {e}", mostrar_pantalla=False)
+
+        if res_exists:
+            set_clauses = []
+            update_params = {}
+            for k, v in new_vendedor_filtered.items():
+                if k.upper() != 'VEN_CODIGO':
+                    set_clauses.append(f"`{k}` = :{k}")
+                    update_params[k] = v
+            update_params['VEN_CODIGO'] = new_vendedor_filtered['VEN_CODIGO']
             
-        escribir_log(f"[OK] Vendedor {codvendedor} - {new_vendedor_data['VEN_NOMBRE']} migrado y creado con exito en {SISTEMA_DESTINO}.")
-        return new_vendedor_data['VEN_NOMBRE']
+            update_query = f"""
+                UPDATE dpvendedor
+                SET {', '.join(set_clauses)}
+                WHERE VEN_CODIGO = :VEN_CODIGO
+            """
+            with target.begin() as conn:
+                conn.execute(text(update_query), update_params)
+            escribir_log(f"[OK] Vendedor {codvendedor} - {new_vendedor_data['VEN_NOMBRE']} ya existia y fue actualizado con exito en {SISTEMA_DESTINO}.")
+            return 'Actualizado'
+        else:
+            df_new_vendedor = pd.DataFrame([new_vendedor_filtered])
+            with target.begin() as conn:
+                df_new_vendedor.to_sql('dpvendedor', con=conn, if_exists='append', index=False)
+            escribir_log(f"[OK] Vendedor {codvendedor} - {new_vendedor_data['VEN_NOMBRE']} migrado y creado con exito en {SISTEMA_DESTINO}.")
+            return new_vendedor_data['VEN_NOMBRE']
         
     except Exception as e:
-        escribir_log(f"[ERROR] Error al migrar el vendedor {codvendedor} al vuelo: {e}")
+        escribir_log(f"[ERROR] Error al migrar/actualizar el vendedor {codvendedor} al vuelo: {e}")
         import traceback
         escribir_log(traceback.format_exc(), mostrar_pantalla=False)
         return False
@@ -349,22 +379,10 @@ def migrar_grupo_faltante(source, target, grupo_orig, gru_codigo_len):
 def migrar_producto_faltante(source, target, cod_producto):
     """
     Busca un producto en la tabla articulo de PSKLOUD (source),
-    lo mapea e inserta en dpinv, dpinvmed y dpprecios de AdaptaPro (target).
-    Retorna el nombre si la migración fue exitosa, False en caso contrario.
+    lo mapea e inserta o actualiza en dpinv, dpinvmed y dpprecios de AdaptaPro (target).
+    Retorna el nombre si la migración/actualización fue exitosa, False en caso contrario.
     """
-    try:
-        with target.connect() as conn:
-            res_exists = conn.execute(
-                text("SELECT INV_CODIGO FROM dpinv WHERE INV_CODIGO = :codigo"),
-                {"codigo": str(cod_producto).strip()}
-            ).first()
-            if res_exists:
-                escribir_log(f"[INFO] El producto {cod_producto} ya existe en {SISTEMA_DESTINO}.", mostrar_pantalla=False)
-                return 'Existente'
-    except Exception as e:
-        escribir_log(f"[ADVERTENCIA] Error al verificar existencia del producto {cod_producto}: {e}", mostrar_pantalla=False)
-
-    escribir_log(f"El producto {cod_producto} no existe en {SISTEMA_DESTINO}. Buscando en {SISTEMA_ORIGEN}...")
+    escribir_log(f"Procesando producto {cod_producto}: Buscando en {SISTEMA_ORIGEN}...")
     
     query_src_prod = """
         SELECT codigo, nombre, grupo, subgrupo, unidad, precio1, impuesto1, fechacrea, costo
@@ -504,16 +522,109 @@ def migrar_producto_faltante(source, target, cod_producto):
         df_invmed = pd.DataFrame([new_invmed_data_filtered])
         df_precios = pd.DataFrame([new_precios_data_filtered])
 
-        with target.begin() as conn:
-            df_inv.to_sql('dpinv', con=conn, if_exists='append', index=False)
-            df_invmed.to_sql('dpinvmed', con=conn, if_exists='append', index=False)
-            df_precios.to_sql('dpprecios', con=conn, if_exists='append', index=False)
+        res_exists = None
+        try:
+            with target.connect() as conn:
+                res_exists = conn.execute(
+                    text("SELECT INV_CODIGO FROM dpinv WHERE INV_CODIGO = :codigo"),
+                    {"codigo": str(cod_producto).strip()}
+                ).first()
+        except Exception as e:
+            escribir_log(f"[ADVERTENCIA] Error al verificar existencia del producto {cod_producto} en destino: {e}", mostrar_pantalla=False)
 
-        escribir_log(f"[OK] Producto {cod_producto} - {new_inv_data['INV_DESCRI']} migrado y creado con exito en {SISTEMA_DESTINO}.")
-        return new_inv_data['INV_DESCRI']
-
+        if res_exists:
+            # 1. Update dpinv
+            set_clauses = []
+            update_params = {}
+            for k, v in new_inv_data_filtered.items():
+                if k.upper() != 'INV_CODIGO':
+                    set_clauses.append(f"`{k}` = :{k}")
+                    update_params[k] = v
+            update_params['INV_CODIGO'] = new_inv_data_filtered['INV_CODIGO']
+            
+            update_query_inv = f"""
+                UPDATE dpinv
+                SET {', '.join(set_clauses)}
+                WHERE INV_CODIGO = :INV_CODIGO
+            """
+            
+            # 2. Update/Insert dpinvmed
+            res_exists_med = None
+            try:
+                with target.connect() as conn:
+                    res_exists_med = conn.execute(
+                        text("SELECT IME_CODIGO FROM dpinvmed WHERE IME_CODIGO = :codigo AND IME_UNDMED = :undmed"),
+                        {"codigo": new_invmed_data_filtered['IME_CODIGO'], "undmed": new_invmed_data_filtered['IME_UNDMED']}
+                    ).first()
+            except Exception as e:
+                escribir_log(f"[ADVERTENCIA] Error al verificar existencia de unidad de medida para {cod_producto}: {e}", mostrar_pantalla=False)
+                
+            set_clauses_med = []
+            update_params_med = {}
+            for k, v in new_invmed_data_filtered.items():
+                if k.upper() not in ['IME_CODIGO', 'IME_UNDMED']:
+                    set_clauses_med.append(f"`{k}` = :{k}")
+                    update_params_med[k] = v
+            update_params_med['IME_CODIGO'] = new_invmed_data_filtered['IME_CODIGO']
+            update_params_med['IME_UNDMED'] = new_invmed_data_filtered['IME_UNDMED']
+            
+            # 3. Update/Insert dpprecios
+            res_exists_pre = None
+            try:
+                with target.connect() as conn:
+                    res_exists_pre = conn.execute(
+                        text("SELECT PRE_CODIGO FROM dpprecios WHERE PRE_CODIGO = :codigo AND PRE_LISTA = 'A'"),
+                        {"codigo": new_precios_data_filtered['PRE_CODIGO']}
+                    ).first()
+            except Exception as e:
+                escribir_log(f"[ADVERTENCIA] Error al verificar existencia de precio para {cod_producto}: {e}", mostrar_pantalla=False)
+                
+            set_clauses_pre = []
+            update_params_pre = {}
+            for k, v in new_precios_data_filtered.items():
+                if k.upper() not in ['PRE_CODIGO', 'PRE_LISTA']:
+                    set_clauses_pre.append(f"`{k}` = :{k}")
+                    update_params_pre[k] = v
+            update_params_pre['PRE_CODIGO'] = new_precios_data_filtered['PRE_CODIGO']
+            update_params_pre['PRE_LISTA'] = 'A'
+            
+            with target.begin() as conn:
+                conn.execute(text(update_query_inv), update_params)
+                
+                if res_exists_med:
+                    if set_clauses_med:
+                        update_query_med = f"""
+                            UPDATE dpinvmed
+                            SET {', '.join(set_clauses_med)}
+                            WHERE IME_CODIGO = :IME_CODIGO AND IME_UNDMED = :IME_UNDMED
+                        """
+                        conn.execute(text(update_query_med), update_params_med)
+                else:
+                    df_invmed.to_sql('dpinvmed', con=conn, if_exists='append', index=False)
+                    
+                if res_exists_pre:
+                    if set_clauses_pre:
+                        update_query_pre = f"""
+                            UPDATE dpprecios
+                            SET {', '.join(set_clauses_pre)}
+                            WHERE PRE_CODIGO = :PRE_CODIGO AND PRE_LISTA = :PRE_LISTA
+                        """
+                        conn.execute(text(update_query_pre), update_params_pre)
+                else:
+                    df_precios.to_sql('dpprecios', con=conn, if_exists='append', index=False)
+                    
+            escribir_log(f"[OK] Producto {cod_producto} - {new_inv_data['INV_DESCRI']} ya existia y fue actualizado con exito en {SISTEMA_DESTINO}.")
+            return 'Actualizado'
+        else:
+            with target.begin() as conn:
+                df_inv.to_sql('dpinv', con=conn, if_exists='append', index=False)
+                df_invmed.to_sql('dpinvmed', con=conn, if_exists='append', index=False)
+                df_precios.to_sql('dpprecios', con=conn, if_exists='append', index=False)
+            escribir_log(f"[OK] Producto {cod_producto} - {new_inv_data['INV_DESCRI']} migrado y creado con exito en {SISTEMA_DESTINO}.")
+            return new_inv_data['INV_DESCRI']
+        
     except Exception as e:
-        escribir_log(f"[ERROR] Error al migrar el producto {cod_producto} al vuelo: {e}")
+        escribir_log(f"[ERROR] Error al migrar/actualizar el producto {cod_producto} al vuelo: {e}")
         import traceback
         escribir_log(traceback.format_exc(), mostrar_pantalla=False)
         return False
@@ -527,6 +638,14 @@ def migrar_facturas(auto=False):
     vendedores_creados = []
     cuentas_a_insertar = []
     retenciones_a_insertar = []
+    
+    clientes_actualizados = []
+    productos_actualizados = []
+    vendedores_actualizados = []
+    
+    clientes_actualizados_set = set()
+    productos_actualizados_set = set()
+    vendedores_actualizados_set = set()
 
     next_control = None
     control_date_str = None
@@ -623,12 +742,11 @@ def migrar_facturas(auto=False):
         if settings.MIGRATE_RETENCIONES_IVA_VENTAS:
             try:
                 with target.connect() as conn:
-                    # Cargar existentes
-                    res_rtis = conn.execute(text("SELECT RTI_NUMCLI, RTI_NUMERO FROM dpdocclirti")).fetchall()
+                    # Cargar existentes (filtrando por RTI_TIPDOC = 'FAV')
+                    res_rtis = conn.execute(text("SELECT RTI_NUMERO FROM dpdocclirti WHERE RTI_TIPDOC = 'FAV'")).fetchall()
                     for r in res_rtis:
                         r0 = (r[0].decode('utf-8', errors='ignore') if isinstance(r[0], bytes) else r[0]) if r[0] else ""
-                        r1 = (r[1].decode('utf-8', errors='ignore') if isinstance(r[1], bytes) else r[1]) if r[1] else ""
-                        retenciones_existentes.add((r0.strip().upper(), r1.strip().upper()))
+                        retenciones_existentes.add(r0.strip().upper())
                     
                     # Buscar el número de RTI máximo
                     res_max = conn.execute(text("SELECT DOC_NUMERO FROM dpdoccli WHERE DOC_TIPDOC = 'RTI' AND DOC_NUMERO IS NOT NULL AND DOC_NUMERO != ''")).fetchall()
@@ -910,17 +1028,20 @@ def migrar_facturas(auto=False):
                 referencia_clean = str(row.get('referencia', '') or '').strip().upper()
                 aplicadoa_clean = str(row.get('aplicadoa', '') or '').strip().zfill(10).upper()
                 
-                # Evitar duplicados usando la tupla (referencia, aplicadoa)
-                if (referencia_clean, aplicadoa_clean) in retenciones_existentes:
+                # Evitar duplicados usando el número de factura aplicada
+                if aplicadoa_clean in retenciones_existentes:
                     cant_omitidos_duplicados += 1
-                    escribir_log(f"OMITIDO (Ya existe en destino) - Retención Comprobante: {referencia_clean} para Factura: {aplicadoa_clean}", mostrar_pantalla=False)
+                    escribir_log(f"OMITIDO (Ya existe en destino) - Retención para Factura: {aplicadoa_clean}", mostrar_pantalla=False)
                     continue
 
-                if codcliente.upper() not in clientes_set:
+                if codcliente.upper() not in clientes_actualizados_set:
                     nombre_creado = migrar_cliente_faltante(source, target, codcliente)
                     if nombre_creado:
+                        clientes_actualizados_set.add(codcliente.upper())
                         clientes_set.add(codcliente.upper())
-                        if nombre_creado != 'Existente':
+                        if nombre_creado == 'Actualizado':
+                            clientes_actualizados.append(codcliente)
+                        elif nombre_creado != 'Existente':
                             clientes_creados.append((codcliente, nombre_creado))
                     else:
                         cant_omitidos_cliente += 1
@@ -1062,6 +1183,7 @@ def migrar_facturas(auto=False):
                     'RTI_FCHDEC': row.get('emision')
                 }
                 retenciones_a_insertar.append(ret_dict)
+                retenciones_existentes.add(aplicadoa_clean)
 
                 cant_aceptados += 1
                 escribir_log(f"ACEPTADO (RTI) - Comprobante: {referencia_clean} | Factura: {aplicadoa_clean} | Monto: {monto_ret} | Porcentaje: {porc_ret}%", mostrar_pantalla=False)
@@ -1075,11 +1197,14 @@ def migrar_facturas(auto=False):
                 escribir_log(f"OMITIDO (Ya existe en destino) - Doc: {doc_codsuc}-{doc_numero}", mostrar_pantalla=False)
                 continue
 
-            if codcliente.upper() not in clientes_set:
+            if codcliente.upper() not in clientes_actualizados_set:
                 nombre_creado = migrar_cliente_faltante(source, target, codcliente)
                 if nombre_creado:
+                    clientes_actualizados_set.add(codcliente.upper())
                     clientes_set.add(codcliente.upper())
-                    if nombre_creado != 'Existente':
+                    if nombre_creado == 'Actualizado':
+                        clientes_actualizados.append(codcliente)
+                    elif nombre_creado != 'Existente':
                         clientes_creados.append((codcliente, nombre_creado))
                 else:
                     cant_omitidos_cliente += 1
@@ -1088,11 +1213,14 @@ def migrar_facturas(auto=False):
 
             codvendedor = str(row['DOC_CODVEN']).strip()
             codvendedor_padded = codvendedor.zfill(6)
-            if codvendedor_padded.upper() not in vendedores_set:
+            if codvendedor_padded.upper() not in vendedores_actualizados_set:
                 nombre_vend = migrar_vendedor_faltante(source, target, codvendedor)
                 if nombre_vend:
+                    vendedores_actualizados_set.add(codvendedor_padded.upper())
                     vendedores_set.add(codvendedor_padded.upper())
-                    if nombre_vend != 'Existente':
+                    if nombre_vend == 'Actualizado':
+                        vendedores_actualizados.append(codvendedor)
+                    elif nombre_vend != 'Existente':
                         vendedores_creados.append((codvendedor, nombre_vend))
                 else:
                     escribir_log(f"[ADVERTENCIA] Vendedor {codvendedor} no existe en {SISTEMA_ORIGEN} y no pudo crearse en {SISTEMA_DESTINO}. Asignando vendedor por defecto '000001'.")
@@ -1231,11 +1359,14 @@ def migrar_facturas(auto=False):
                     for item_idx, det_row in df_doc_details.reset_index(drop=True).iterrows():
                         cod_producto = str(det_row['MOV_CODIGO']).strip()
                         
-                        if cod_producto.upper() not in productos_set:
+                        if cod_producto.upper() not in productos_actualizados_set:
                             desc_creada = migrar_producto_faltante(source, target, cod_producto)
                             if desc_creada:
+                                productos_actualizados_set.add(cod_producto.upper())
                                 productos_set.add(cod_producto.upper())
-                                if desc_creada != 'Existente':
+                                if desc_creada == 'Actualizado':
+                                    productos_actualizados.append(cod_producto)
+                                elif desc_creada != 'Existente':
                                     productos_creados.append((cod_producto, desc_creada))
                             else:
                                 cant_omitidos_producto += 1
@@ -1558,11 +1689,14 @@ def migrar_facturas(auto=False):
             for item_idx, det_row in df_doc_details.reset_index(drop=True).iterrows():
                 cod_producto = str(det_row['MOV_CODIGO']).strip()
                 
-                if cod_producto.upper() not in productos_set:
+                if cod_producto.upper() not in productos_actualizados_set:
                     desc_creada = migrar_producto_faltante(source, target, cod_producto)
                     if desc_creada:
+                        productos_actualizados_set.add(cod_producto.upper())
                         productos_set.add(cod_producto.upper())
-                        if desc_creada != 'Existente':
+                        if desc_creada == 'Actualizado':
+                            productos_actualizados.append(cod_producto)
+                        elif desc_creada != 'Existente':
                             productos_creados.append((cod_producto, desc_creada))
                     else:
                         cant_omitidos_producto += 1
@@ -1747,35 +1881,41 @@ def migrar_facturas(auto=False):
                         )
 
             if cuentas_a_insertar:
-                cuentas_filtradas = []
-                for cta_item in cuentas_a_insertar:
-                    cta_item_sanitized = sanitizar_valores_dict({k.upper(): v for k, v in cta_item.items()}, dpdocclicta_col_types)
-                    cuentas_filtradas.append(cta_item_sanitized)
-                    
-                df_cuentas_insert = pd.DataFrame(cuentas_filtradas)
-                escribir_log(f"Insertando {len(df_cuentas_insert)} registros de cuentas en dpdocclicta...")
-                with target.begin() as conn:
-                    df_cuentas_insert.to_sql('dpdocclicta', con=conn, if_exists='append', index=False, method='multi', chunksize=500)
+                if real_dpdocclicta:
+                    cuentas_filtradas = []
+                    for cta_item in cuentas_a_insertar:
+                        cta_item_sanitized = sanitizar_valores_dict({k.upper(): v for k, v in cta_item.items()}, dpdocclicta_col_types)
+                        cuentas_filtradas.append(cta_item_sanitized)
+                        
+                    df_cuentas_insert = pd.DataFrame(cuentas_filtradas)
+                    escribir_log(f"Insertando {len(df_cuentas_insert)} registros de cuentas en dpdocclicta...")
+                    with target.begin() as conn:
+                        df_cuentas_insert.to_sql('dpdocclicta', con=conn, if_exists='append', index=False, method='multi', chunksize=500)
+                else:
+                    escribir_log("[INFO] La tabla dpdocclicta no existe en el destino, omitiendo inserción de cuentas contables.")
 
             if retenciones_a_insertar:
                 real_dpdocclirti, dpdocclirti_col_types = obtener_columnas_y_tipos(target, 'dpdocclirti')
-                dpdocclirti_col_types = {k.upper(): v for k, v in dpdocclirti_col_types.items()}
-                
-                retenciones_filtradas = []
-                for ret_item in retenciones_a_insertar:
-                    ret_item_sanitized = sanitizar_valores_dict({k.upper(): v for k, v in ret_item.items()}, dpdocclirti_col_types)
-                    retenciones_filtradas.append(ret_item_sanitized)
+                if real_dpdocclirti:
+                    dpdocclirti_col_types = {k.upper(): v for k, v in dpdocclirti_col_types.items()}
                     
-                df_retenciones_insert = pd.DataFrame(retenciones_filtradas)
-                
-                # Convertir fechas de manera segura
-                df_retenciones_insert['RTI_FECHA'] = safe_date_conversion(df_retenciones_insert['RTI_FECHA']).fillna(datetime.now().date())
-                if 'RTI_FCHDEC' in df_retenciones_insert.columns:
-                    df_retenciones_insert['RTI_FCHDEC'] = safe_date_conversion(df_retenciones_insert['RTI_FCHDEC']).fillna(df_retenciones_insert['RTI_FECHA'])
-                
-                escribir_log(f"Insertando {len(df_retenciones_insert)} registros de retenciones en dpdocclirti...")
-                with target.begin() as conn:
-                    df_retenciones_insert.to_sql('dpdocclirti', con=conn, if_exists='append', index=False, method='multi', chunksize=500)
+                    retenciones_filtradas = []
+                    for ret_item in retenciones_a_insertar:
+                        ret_item_sanitized = sanitizar_valores_dict({k.upper(): v for k, v in ret_item.items()}, dpdocclirti_col_types)
+                        retenciones_filtradas.append(ret_item_sanitized)
+                        
+                    df_retenciones_insert = pd.DataFrame(retenciones_filtradas)
+                    
+                    # Convertir fechas de manera segura
+                    df_retenciones_insert['RTI_FECHA'] = safe_date_conversion(df_retenciones_insert['RTI_FECHA']).fillna(datetime.now().date())
+                    if 'RTI_FCHDEC' in df_retenciones_insert.columns:
+                        df_retenciones_insert['RTI_FCHDEC'] = safe_date_conversion(df_retenciones_insert['RTI_FCHDEC']).fillna(df_retenciones_insert['RTI_FECHA'])
+                    
+                    escribir_log(f"Insertando {len(df_retenciones_insert)} registros de retenciones en dpdocclirti...")
+                    with target.begin() as conn:
+                        df_retenciones_insert.to_sql('dpdocclirti', con=conn, if_exists='append', index=False, method='multi', chunksize=500)
+                else:
+                    escribir_log("[INFO] La tabla dpdocclirti no existe en el destino, omitiendo inserción de retenciones.")
 
             escribir_log("[OK] Migracion completada con exito en la base de datos.")
         else:
@@ -1797,15 +1937,30 @@ def migrar_facturas(auto=False):
             for cod, nom in clientes_creados:
                 console.print(f"  - [cyan]{cod}[/]: {nom}")
                 
+        console.print(f"Clientes actualizados: [bold]{len(clientes_actualizados)}[/]")
+        if clientes_actualizados:
+            for cod in clientes_actualizados:
+                console.print(f"  - [cyan]{cod}[/]")
+                
         console.print(f"Productos creados : [bold]{len(productos_creados)}[/]")
         if productos_creados:
             for cod, desc in productos_creados:
                 console.print(f"  - [cyan]{cod}[/]: {desc}")
 
+        console.print(f"Productos actualizados: [bold]{len(productos_actualizados)}[/]")
+        if productos_actualizados:
+            for cod in productos_actualizados:
+                console.print(f"  - [cyan]{cod}[/]")
+
         console.print(f"Vendedores creados: [bold]{len(vendedores_creados)}[/]")
         if vendedores_creados:
             for cod, nom in vendedores_creados:
                 console.print(f"  - [cyan]{cod}[/]: {nom}")
+
+        console.print(f"Vendedores actualizados: [bold]{len(vendedores_actualizados)}[/]")
+        if vendedores_actualizados:
+            for cod in vendedores_actualizados:
+                console.print(f"  - [cyan]{cod}[/]")
 
     except Exception as e:
         escribir_log(f"ERROR GENERAL EN MIGRACION: {e}")

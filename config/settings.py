@@ -21,9 +21,9 @@ if not env_path.exists() and getattr(sys, 'frozen', False) and hasattr(sys, '_ME
     env_path = Path(sys._MEIPASS) / ".env"
 
 try:
-    load_dotenv(dotenv_path=env_path, encoding="utf-8")
+    load_dotenv(dotenv_path=env_path, encoding="utf-8", override=True)
 except UnicodeDecodeError:
-    load_dotenv(dotenv_path=env_path, encoding="latin-1")
+    load_dotenv(dotenv_path=env_path, encoding="latin-1", override=True)
 
 
 class Settings:

@@ -57,8 +57,20 @@ def get_target_engine():
         # Usamos mysql+pymysql por defecto para evitar problemas en ejecutables compilados con PyInstaller
         driver = "mysql+pymysql"
             
-        return create_engine(
+        engine = create_engine(
             f"{driver}://{settings.TARGET_DB['user']}:{settings.TARGET_DB['password']}@"
             f"{settings.TARGET_DB['host']}:{port}/{settings.TARGET_DB['database']}?charset={charset}",
             pool_pre_ping=True
         )
+
+        from sqlalchemy import event
+        @event.listens_for(engine, 'connect')
+        def disable_fk_checks(dbapi_connection, connection_record):
+            try:
+                cursor = dbapi_connection.cursor()
+                cursor.execute("SET FOREIGN_KEY_CHECKS = 0;")
+                cursor.close()
+            except Exception:
+                pass
+
+        return engine

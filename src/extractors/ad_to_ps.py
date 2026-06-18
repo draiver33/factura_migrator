@@ -137,22 +137,10 @@ def cargar_catalogos_destino(target):
 def migrar_cliente_faltante(source, target, codcliente):
     """
     Busca un cliente en la tabla dpclientes de Adaptapro (source),
-    lo mapea e inserta en la tabla cliempre de PSKLOUD (target).
-    Retorna el nombre si la migración fue exitosa, False en caso contrario.
+    lo mapea e inserta o actualiza en la tabla cliempre de PSKLOUD (target).
+    Retorna el nombre si la migración/actualización fue exitosa, False en caso contrario.
     """
-    try:
-        with target.connect() as conn:
-            res_exists = conn.execute(
-                text("SELECT codigo FROM cliempre WHERE codigo = :codigo"),
-                {"codigo": str(codcliente).strip()}
-            ).first()
-            if res_exists:
-                escribir_log(f"[INFO] El cliente {codcliente} ya existe en {SISTEMA_DESTINO}.", mostrar_pantalla=False)
-                return 'Existente'
-    except Exception as e:
-        escribir_log(f"[ADVERTENCIA] Error al verificar existencia del cliente {codcliente}: {e}", mostrar_pantalla=False)
-
-    escribir_log(f"El cliente {codcliente} no existe en {SISTEMA_DESTINO}. Buscando en {SISTEMA_ORIGEN}...")
+    escribir_log(f"Procesando cliente {codcliente}: Buscando en {SISTEMA_ORIGEN}...")
     
     try:
         dpclientes_real, dpclientes_cols = obtener_columnas_origen(source, 'dpclientes')
@@ -278,16 +266,43 @@ def migrar_cliente_faltante(source, target, codcliente):
             if k.lower() in cliempre_cols
         }
 
-        df_new_client = pd.DataFrame([new_client_data_filtered])
-        
-        with target.begin() as conn:
-            df_new_client.to_sql('cliempre', con=conn, if_exists='append', index=False)
+        res_exists = None
+        try:
+            with target.connect() as conn:
+                res_exists = conn.execute(
+                    text("SELECT codigo FROM cliempre WHERE codigo = :codigo"),
+                    {"codigo": str(codcliente).strip()}
+                ).first()
+        except Exception as e:
+            escribir_log(f"[ADVERTENCIA] Error al verificar existencia del cliente {codcliente} en destino: {e}", mostrar_pantalla=False)
+
+        if res_exists:
+            set_clauses = []
+            update_params = {}
+            for k, v in new_client_data_filtered.items():
+                if k.lower() != 'codigo':
+                    set_clauses.append(f"`{k}` = :{k}")
+                    update_params[k] = v
+            update_params['codigo'] = new_client_data_filtered['codigo']
             
-        escribir_log(f"[OK] Cliente {codcliente} - {new_client_data['nombre']} migrado y creado con exito en {SISTEMA_DESTINO}.")
-        return new_client_data['nombre']
+            update_query = f"""
+                UPDATE cliempre
+                SET {', '.join(set_clauses)}
+                WHERE codigo = :codigo
+            """
+            with target.begin() as conn:
+                conn.execute(text(update_query), update_params)
+            escribir_log(f"[OK] Cliente {codcliente} - {new_client_data['nombre']} ya existia y fue actualizado con exito en {SISTEMA_DESTINO}.")
+            return 'Actualizado'
+        else:
+            df_new_client = pd.DataFrame([new_client_data_filtered])
+            with target.begin() as conn:
+                df_new_client.to_sql('cliempre', con=conn, if_exists='append', index=False)
+            escribir_log(f"[OK] Cliente {codcliente} - {new_client_data['nombre']} migrado y creado con exito en {SISTEMA_DESTINO}.")
+            return new_client_data['nombre']
         
     except Exception as e:
-        escribir_log(f"[ERROR] Error al migrar el cliente {codcliente} al vuelo: {e}")
+        escribir_log(f"[ERROR] Error al migrar/actualizar el cliente {codcliente} al vuelo: {e}")
         import traceback
         escribir_log(traceback.format_exc(), mostrar_pantalla=False)
         return False
@@ -295,10 +310,10 @@ def migrar_cliente_faltante(source, target, codcliente):
 def migrar_vendedor_faltante(source, target, codvendedor):
     """
     Busca un vendedor en la tabla dpvendedor de Adaptapro (source),
-    lo mapea e inserta en la tabla listvend de PSKLOUD (target).
-    Retorna el nombre si la migración fue exitosa, False en caso contrario.
+    lo mapea e inserta o actualiza en la tabla listvend de PSKLOUD (target).
+    Retorna el nombre si la migración/actualización fue exitosa, False en caso contrario.
     """
-    escribir_log(f"El vendedor {codvendedor} no existe en {SISTEMA_DESTINO}. Buscando en {SISTEMA_ORIGEN}...")
+    escribir_log(f"Procesando vendedor {codvendedor}: Buscando en {SISTEMA_ORIGEN}...")
     
     try:
         with target.connect() as conn:
@@ -306,11 +321,9 @@ def migrar_vendedor_faltante(source, target, codvendedor):
                 text("SELECT codigo FROM listvend WHERE codigo = :codigo"),
                 {"codigo": str(codvendedor).strip()}
             ).first()
-            if res_exists:
-                escribir_log(f"[INFO] El vendedor {codvendedor} ya existe en {SISTEMA_DESTINO}.", mostrar_pantalla=False)
-                return 'Existente'
     except Exception as e:
-        escribir_log(f"[ADVERTENCIA] Error al verificar existencia del vendedor {codvendedor}: {e}", mostrar_pantalla=False)
+        res_exists = None
+        escribir_log(f"[ADVERTENCIA] Error al verificar existencia del vendedor {codvendedor} en destino: {e}", mostrar_pantalla=False)
 
     try:
         dpvendedor_real, dpvendedor_cols = obtener_columnas_origen(source, 'dpvendedor')
@@ -394,16 +407,33 @@ def migrar_vendedor_faltante(source, target, codvendedor):
             if k.lower() in listvend_cols
         }
         
-        df_new_vendedor = pd.DataFrame([new_vendedor_filtered])
-        
-        with target.begin() as conn:
-            df_new_vendedor.to_sql('listvend', con=conn, if_exists='append', index=False)
+        if res_exists:
+            set_clauses = []
+            update_params = {}
+            for k, v in new_vendedor_filtered.items():
+                if k.lower() != 'codigo':
+                    set_clauses.append(f"`{k}` = :{k}")
+                    update_params[k] = v
+            update_params['codigo'] = new_vendedor_filtered['codigo']
             
-        escribir_log(f"[OK] Vendedor {codvendedor} - {new_vendedor_data['nombre']} migrado y creado con exito en {SISTEMA_DESTINO}.")
-        return new_vendedor_data['nombre']
+            update_query = f"""
+                UPDATE listvend
+                SET {', '.join(set_clauses)}
+                WHERE codigo = :codigo
+            """
+            with target.begin() as conn:
+                conn.execute(text(update_query), update_params)
+            escribir_log(f"[OK] Vendedor {codvendedor} - {new_vendedor_data['nombre']} ya existia y fue actualizado con exito en {SISTEMA_DESTINO}.")
+            return 'Actualizado'
+        else:
+            df_new_vendedor = pd.DataFrame([new_vendedor_filtered])
+            with target.begin() as conn:
+                df_new_vendedor.to_sql('listvend', con=conn, if_exists='append', index=False)
+            escribir_log(f"[OK] Vendedor {codvendedor} - {new_vendedor_data['nombre']} migrado y creado con exito en {SISTEMA_DESTINO}.")
+            return new_vendedor_data['nombre']
         
     except Exception as e:
-        escribir_log(f"[ERROR] Error al migrar el vendedor {codvendedor} al vuelo: {e}")
+        escribir_log(f"[ERROR] Error al migrar/actualizar el vendedor {codvendedor} al vuelo: {e}")
         import traceback
         escribir_log(traceback.format_exc(), mostrar_pantalla=False)
         return False
@@ -474,23 +504,21 @@ def migrar_grupo_faltante(source, target, grupo_orig):
 def migrar_producto_faltante(source, target, cod_producto):
     """
     Busca un producto en la tabla dpinv y dpprecios de Adaptapro (source),
-    lo mapea e inserta en la tabla articulo de PSKLOUD (target).
-    Retorna el nombre si la migración fue exitosa, False en caso contrario.
+    lo mapea e inserta o actualiza en la tabla articulo de PSKLOUD (target).
+    Retorna el nombre si la migración/actualización fue exitosa, False en caso contrario.
     """
+    escribir_log(f"Procesando producto {cod_producto}: Buscando en {SISTEMA_ORIGEN}...")
+    
     try:
         with target.connect() as conn:
             res_exists = conn.execute(
                 text("SELECT codigo FROM articulo WHERE codigo = :codigo"),
                 {"codigo": str(cod_producto).strip()}
             ).first()
-            if res_exists:
-                escribir_log(f"[INFO] El producto {cod_producto} ya existe en {SISTEMA_DESTINO}.", mostrar_pantalla=False)
-                return 'Existente'
     except Exception as e:
-        escribir_log(f"[ADVERTENCIA] Error al verificar existencia del producto {cod_producto}: {e}", mostrar_pantalla=False)
+        res_exists = None
+        escribir_log(f"[ADVERTENCIA] Error al verificar existencia del producto {cod_producto} en destino: {e}", mostrar_pantalla=False)
 
-    escribir_log(f"El producto {cod_producto} no existe en {SISTEMA_DESTINO}. Buscando en {SISTEMA_ORIGEN}...")
-    
     try:
         dpinv_real, dpinv_cols = obtener_columnas_origen(source, 'dpinv')
         if not dpinv_real:
@@ -610,16 +638,34 @@ def migrar_producto_faltante(source, target, cod_producto):
             articulo_cols = {col[0].lower() for col in res_articulo_cols}
 
         new_prod_filtered = {k: v for k, v in new_prod_data.items() if k.lower() in articulo_cols}
-        df_prod = pd.DataFrame([new_prod_filtered])
 
-        with target.begin() as conn:
-            df_prod.to_sql('articulo', con=conn, if_exists='append', index=False)
-
-        escribir_log(f"[OK] Producto {cod_producto} - {new_prod_data['nombre']} migrado y creado con exito en {SISTEMA_DESTINO}.")
-        return new_prod_data['nombre']
+        if res_exists:
+            set_clauses = []
+            update_params = {}
+            for k, v in new_prod_filtered.items():
+                if k.lower() != 'codigo':
+                    set_clauses.append(f"`{k}` = :{k}")
+                    update_params[k] = v
+            update_params['codigo'] = new_prod_filtered['codigo']
+            
+            update_query = f"""
+                UPDATE articulo
+                SET {', '.join(set_clauses)}
+                WHERE codigo = :codigo
+            """
+            with target.begin() as conn:
+                conn.execute(text(update_query), update_params)
+            escribir_log(f"[OK] Producto {cod_producto} - {new_prod_data['nombre']} ya existia y fue actualizado con exito en {SISTEMA_DESTINO}.")
+            return 'Actualizado'
+        else:
+            df_prod = pd.DataFrame([new_prod_filtered])
+            with target.begin() as conn:
+                df_prod.to_sql('articulo', con=conn, if_exists='append', index=False)
+            escribir_log(f"[OK] Producto {cod_producto} - {new_prod_data['nombre']} migrado y creado con exito en {SISTEMA_DESTINO}.")
+            return new_prod_data['nombre']
 
     except Exception as e:
-        escribir_log(f"[ERROR] Error al migrar el producto {cod_producto} al vuelo: {e}")
+        escribir_log(f"[ERROR] Error al migrar/actualizar el producto {cod_producto} al vuelo: {e}")
         import traceback
         escribir_log(traceback.format_exc(), mostrar_pantalla=False)
         return False
@@ -631,6 +677,14 @@ def migrar_facturas(auto=False):
     clientes_creados = []
     productos_creados = []
     vendedores_creados = []
+    
+    clientes_actualizados = []
+    productos_actualizados = []
+    vendedores_actualizados = []
+    
+    clientes_actualizados_set = set()
+    productos_actualizados_set = set()
+    vendedores_actualizados_set = set()
 
     next_control = None
     fecha_desde_str = None
@@ -1008,11 +1062,14 @@ def migrar_facturas(auto=False):
                 continue
 
             # Validación 2: Cliente
-            if codcliente.upper() not in clientes_set:
+            if codcliente.upper() not in clientes_actualizados_set:
                 nombre_creado = migrar_cliente_faltante(source, target, codcliente)
                 if nombre_creado:
+                    clientes_actualizados_set.add(codcliente.upper())
                     clientes_set.add(codcliente.upper())
-                    if nombre_creado != 'Existente':
+                    if nombre_creado == 'Actualizado':
+                        clientes_actualizados.append(codcliente)
+                    elif nombre_creado != 'Existente':
                         clientes_creados.append((codcliente, nombre_creado))
                 else:
                     cant_omitidos_cliente += 1
@@ -1021,11 +1078,14 @@ def migrar_facturas(auto=False):
 
             # Validación 2.5: Vendedor
             codvendedor = str(row['vendedor']).strip()
-            if codvendedor.upper() not in vendedores_set:
+            if codvendedor.upper() not in vendedores_actualizados_set:
                 nombre_vend = migrar_vendedor_faltante(source, target, codvendedor)
                 if nombre_vend:
+                    vendedores_actualizados_set.add(codvendedor.upper())
                     vendedores_set.add(codvendedor.upper())
-                    if nombre_vend != 'Existente':
+                    if nombre_vend == 'Actualizado':
+                        vendedores_actualizados.append(codvendedor)
+                    elif nombre_vend != 'Existente':
                         vendedores_creados.append((codvendedor, nombre_vend))
                 else:
                     escribir_log(f"[ADVERTENCIA] Vendedor {codvendedor} no existe en {SISTEMA_ORIGEN} y no pudo crearse en {SISTEMA_DESTINO}. Asignando vendedor por defecto '000001'.")
@@ -1046,11 +1106,14 @@ def migrar_facturas(auto=False):
                 cod_producto = str(det_row['codigo']).strip()
                 
                 # Validación 3: Productos
-                if cod_producto.upper() not in productos_set:
+                if cod_producto.upper() not in productos_actualizados_set:
                     desc_creada = migrar_producto_faltante(source, target, cod_producto)
                     if desc_creada:
+                        productos_actualizados_set.add(cod_producto.upper())
                         productos_set.add(cod_producto.upper())
-                        if desc_creada != 'Existente':
+                        if desc_creada == 'Actualizado':
+                            productos_actualizados.append(cod_producto)
+                        elif desc_creada != 'Existente':
                             productos_creados.append((cod_producto, desc_creada))
                     else:
                         cant_omitidos_producto += 1
@@ -1350,15 +1413,30 @@ def migrar_facturas(auto=False):
             for cod, nom in clientes_creados:
                 console.print(f"  - [cyan]{cod}[/]: {nom}")
                 
+        console.print(f"Clientes actualizados en {SISTEMA_DESTINO}: [bold]{len(clientes_actualizados)}[/]")
+        if clientes_actualizados:
+            for cod in clientes_actualizados:
+                console.print(f"  - [cyan]{cod}[/]")
+                
         console.print(f"Productos creados en {SISTEMA_DESTINO}: [bold]{len(productos_creados)}[/]")
         if productos_creados:
             for cod, desc in productos_creados:
                 console.print(f"  - [cyan]{cod}[/]: {desc}")
+                
+        console.print(f"Productos actualizados en {SISTEMA_DESTINO}: [bold]{len(productos_actualizados)}[/]")
+        if productos_actualizados:
+            for cod in productos_actualizados:
+                console.print(f"  - [cyan]{cod}[/]")
 
         console.print(f"Vendedores creados en {SISTEMA_DESTINO}: [bold]{len(vendedores_creados)}[/]")
         if vendedores_creados:
             for cod, nom in vendedores_creados:
                 console.print(f"  - [cyan]{cod}[/]: {nom}")
+
+        console.print(f"Vendedores actualizados en {SISTEMA_DESTINO}: [bold]{len(vendedores_actualizados)}[/]")
+        if vendedores_actualizados:
+            for cod in vendedores_actualizados:
+                console.print(f"  - [cyan]{cod}[/]")
 
     except Exception as e:
         escribir_log(f"ERROR GENERAL EN MIGRACION: {e}")
