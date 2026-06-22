@@ -1094,7 +1094,7 @@ def migrar_facturas(auto=False):
                 head_dict['DOC_CODMON'] = 'Bs'
                 head_dict['DOC_CONDIC'] = 'CONTADO'
                 head_dict['DOC_PLAZO'] = 0
-                head_dict['DOC_FCHVEN'] = row.get('vence') or row.get('emision')
+                head_dict['DOC_FCHVEN'] = row.get('DOC_FCHVEN') or row.get('DOC_FECHA')
                 head_dict['DOC_HORA'] = row.get('DOC_HORA') or datetime.now().strftime("%H:%M:%S")
                 head_dict['DOC_IMPOTR'] = 0.00
                 
@@ -1176,11 +1176,11 @@ def migrar_facturas(auto=False):
                     'RTI_CODSUC': sucursal_asociada,
                     'RTI_DOCTIP': 'RTI',
                     'RTI_DOCNUM': doc_numero,
-                    'RTI_FECHA': row.get('emision'),
+                    'RTI_FECHA': row.get('DOC_FECHA'),
                     'RTI_CONTAB': '',
                     'RTI_TIPTRA': 'D',
                     'RTI_NUMCLI': referencia_clean,
-                    'RTI_FCHDEC': row.get('emision')
+                    'RTI_FCHDEC': row.get('DOC_FECHA')
                 }
                 retenciones_a_insertar.append(ret_dict)
                 retenciones_existentes.add(aplicadoa_clean)
