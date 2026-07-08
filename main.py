@@ -3,6 +3,7 @@ from src.utils.db import get_source_engine, get_target_engine
 from src.utils.validator import validar_tablas_destino
 from src.extractors.ps_to_ad import migrar_facturas as ps_to_ad_migrar
 from src.extractors.ad_to_ps import migrar_facturas as ad_to_ps_migrar
+from src.utils.version import __version__
 from rich.console import Console
 from rich.prompt import Prompt
 from sqlalchemy import text
@@ -15,7 +16,7 @@ def run_migration():
     destino = settings.SISTEMA_DESTINO
     
     console.print(f"\n[bold yellow]=======================================================[/]")
-    console.print(f"[bold green]   Migrar datos de {origen} a {destino}[/]")
+    console.print(f"[bold green]   Migrar datos de {origen} a {destino} v{__version__}[/]")
     console.print(f"[bold yellow]=======================================================[/]\n")
     
     # 2. Validar que la configuración esté cargada

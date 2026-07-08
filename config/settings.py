@@ -54,8 +54,18 @@ class Settings:
     MigMaeDes = os.getenv("MigMaeDes", "false").strip().lower() == "true"
     TEST_SINGLE_DOC = os.getenv("TEST_SINGLE_DOC", "false").strip().lower() == "true"
     MIGRATE_RETENCIONES_IVA_VENTAS = os.getenv("MIGRATE_RETENCIONES_IVA_VENTAS", "false").strip().lower() == "true"
+    MIGRATE_RETENCIONES_ISLR_VENTAS = os.getenv("MIGRATE_RETENCIONES_ISLR_VENTAS", "false").strip().lower() == "true"
+    FILTER_INV_UTILIZ_V = os.getenv("FILTER_INV_UTILIZ_V", "false").strip().lower() == "true"
     DEB_CODCTA = os.getenv("DEB_CODCTA", "49140")
     CRE_CODCTA = os.getenv("CRE_CODCTA", "69195")
+    
+    # Constantes para la generación del idvalidacion en PSKLOUD
+    VALIDACION_MIDDLE = os.getenv("VALIDACION_MIDDLE", "249F")
+    VALIDACION_SUFFIX = os.getenv("VALIDACION_SUFFIX", "133")
+    try:
+        VALIDACION_SEQ_BASE = int(os.getenv("VALIDACION_SEQ_BASE", "0").strip())
+    except ValueError:
+        VALIDACION_SEQ_BASE = 0
     
     # Versiones de MySQL para selección dinámica de driver
     SOURCE_MYSQL_VERSION = os.getenv("SOURCE_MYSQL_VERSION", "4.1.22")

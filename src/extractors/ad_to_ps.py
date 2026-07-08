@@ -6,7 +6,7 @@ import pandas as pd
 from rich.prompt import Prompt
 from src.utils.db import get_source_engine, get_target_engine
 from config.settings import settings
-from src.extractors.base import console, escribir_log, safe_date_conversion, safe_datetime_conversion, obtener_columnas_y_tipos, sanitizar_valores_dict
+from src.extractors.base import console, escribir_log, safe_date_conversion, safe_datetime_conversion, obtener_columnas_y_tipos, sanitizar_valores_dict, aplicar_valores_por_defecto
 
 SISTEMA_ORIGEN = "Adaptapro"
 SISTEMA_DESTINO = "PSKLOUD"
@@ -14,7 +14,7 @@ SISTEMA_DESTINO = "PSKLOUD"
 def generar_idvalidacion(emision, documento):
     """
     Genera un idvalidacion único para cada registro en operti de PSKLOUD.
-    Sigue el formato: [Year-1980][1-char-hex]279E[2-char-hex]242
+    Sigue el formato: [Year-1980][1-char-hex][MIDDLE][2-char-hex][SUFFIX]
     El valor variable se obtiene de forma determinista usando el hash del documento.
     """
     if isinstance(emision, bytes):
@@ -32,7 +32,10 @@ def generar_idvalidacion(emision, documento):
     var1 = h[0]
     var2 = h[1:3]
     
-    return f"{year_part}{var1}279E{var2}242".upper()
+    middle = settings.VALIDACION_MIDDLE
+    suffix = settings.VALIDACION_SUFFIX
+    
+    return f"{year_part}{var1}{middle}{var2}{suffix}".upper()
 
 def generar_pid(line_index, fechayhora):
     """
@@ -151,7 +154,9 @@ def migrar_cliente_faltante(source, target, codcliente):
             'CLI_CODIGO', 'CLI_NOMBRE', 'CLI_RIF',
             'CLI_DIR1', 'CLI_DIR2', 'CLI_DIR3', 'CLI_DIR4',
             'CLI_DIRE1', 'CLI_DIRE2', 'CLI_DIRE3',
-            'CLI_AREA', 'CLI_TEL1', 'CLI_FECHA', 'CLI_LIMITE', 'CLI_DIAS', 'CLI_CODVEN',
+            'CLI_AREA', 'CLI_TEL1', 'CLI_TEL2', 'CLI_TEL3', 'CLI_TEL4', 'CLI_TEL5', 'CLI_TEL6',
+            'CLI_PAIS', 'CLI_ESTADO', 'CLI_MUNICI', 'CLI_PARROQ',
+            'CLI_FECHA', 'CLI_LIMITE', 'CLI_DIAS', 'CLI_CODVEN',
             'CLI_CONDIC', 'CLI_NIT', 'CLI_CONTRI', 'CLI_EMAIL', 'CLI_SITUAC', 'CLI_TIPPER',
             'CLI_RESIDE', 'CLI_CODMON', 'CLI_CONESP'
         ]
@@ -205,7 +210,39 @@ def migrar_cliente_faltante(source, target, codcliente):
         
         area = str(row['CLI_AREA'] or '').strip()
         tel1 = str(row['CLI_TEL1'] or '').strip()
-        telefonos_completo = f"{area}-{tel1}".strip()[0:150]
+        
+        area_digits = ''.join(c for c in area if c.isdigit())
+        tel1_digits = ''.join(c for c in tel1 if c.isdigit())
+        area_clean = area.lstrip('0')
+        tel1_clean = tel1.lstrip('0')
+        
+        if area_digits and (tel1.startswith(area) or tel1_digits.startswith(area_digits) or (area_clean and tel1_clean.startswith(area_clean))):
+            base_tel = tel1
+        elif area and tel1:
+            base_tel = f"{area}-{tel1}".strip()
+        else:
+            base_tel = (area or tel1)
+
+        tels1 = []
+        if base_tel:
+            tels1.append(base_tel)
+        for i in [2, 3]:
+            val = str(row.get(f"CLI_TEL{i}") or '').strip()
+            if val:
+                tels1.append(val)
+        telefonos_completo = ' '.join(tels1)[0:150]
+
+        tels2 = []
+        for i in [4, 5, 6]:
+            val = str(row.get(f"CLI_TEL{i}") or '').strip()
+            if val:
+                tels2.append(val)
+        telefono_movil_completo = ' '.join(tels2)[0:150]
+
+        campo1_val = str(row.get('CLI_PAIS') or '').strip()[0:40]
+        campo2_val = str(row.get('CLI_ESTADO') or '').strip()[0:40]
+        campo3_val = str(row.get('CLI_MUNICI') or '').strip()[0:40]
+        campo4_val = str(row.get('CLI_PARROQ') or '').strip()[0:40]
         
         cli_status = 2 if (pd.notna(row['CLI_SITUAC']) and str(row['CLI_SITUAC']).upper() == 'ACTIVO') else 1
         cli_credito = 'S' if (pd.isna(row['CLI_CONDIC']) or str(row['CLI_CONDIC']).strip() == '' or str(row['CLI_CONDIC']).upper() == 'CREDITO') else 'N'
@@ -238,6 +275,11 @@ def migrar_cliente_faltante(source, target, codcliente):
             "nronit": str(row['CLI_NIT']).strip()[0:25] if pd.notna(row['CLI_NIT']) else "",
             "direccion": direccion_completa,
             "telefonos": telefonos_completo,
+            "telefono_movil": telefono_movil_completo,
+            "campo1": campo1_val,
+            "campo2": campo2_val,
+            "campo3": campo3_val,
+            "campo4": campo4_val,
             "fecha": cli_fecha if cli_fecha else datetime.now().date(),
             "limite": float(row['CLI_LIMITE']) if pd.notna(row['CLI_LIMITE']) else 0.0,
             "dias": cli_dias,
@@ -256,6 +298,9 @@ def migrar_cliente_faltante(source, target, codcliente):
             "sector": "01",
             "tipo": "01"
         }
+        
+        # Aplicar valores por defecto desde .env si están configurados
+        new_client_data = aplicar_valores_por_defecto('cliempre', new_client_data)
         
         with target.connect() as conn:
             res_cols = conn.execute(text("DESCRIBE cliempre"))
@@ -398,6 +443,9 @@ def migrar_vendedor_faltante(source, target, codvendedor):
             "fecha": ven_fecha if ven_fecha else datetime.now().date()
         }
         
+        # Aplicar valores por defecto desde .env si están configurados
+        new_vendedor_data = aplicar_valores_por_defecto('listvend', new_vendedor_data)
+        
         with target.connect() as conn:
             res_cols = conn.execute(text("DESCRIBE listvend"))
             listvend_cols = {r[0].lower() for r in res_cols}
@@ -481,6 +529,9 @@ def migrar_grupo_faltante(source, target, grupo_orig):
             "descuento": 0.0
         }
         
+        # Aplicar valores por defecto desde .env si están configurados
+        new_grupo_data = aplicar_valores_por_defecto('grupos', new_grupo_data)
+        
         with target.connect() as conn:
             res_cols = conn.execute(text("DESCRIBE grupos"))
             grupos_cols = {r[0].lower() for r in res_cols}
@@ -500,6 +551,46 @@ def migrar_grupo_faltante(source, target, grupo_orig):
     except Exception as e:
         escribir_log(f"[ERROR] Error al migrar el grupo {grupo_orig} (padded: {grupo_padded}) al vuelo: {e}")
         return False
+
+def obtener_tasa_cambio(target_engine, pre_fecha):
+    """
+    Busca la tasa de cambio de la tabla monedas_varianza en el destino para la fecha dada.
+    Si no hay tasa para esa fecha, retorna la última tasa registrada.
+    Si no existe la tabla o falla, retorna 1.0.
+    """
+    try:
+        with target_engine.connect() as conn:
+            # Primero verificar si monedas_varianza existe
+            res_tables = conn.execute(text("SHOW TABLES"))
+            tgt_tables = {
+                (r[0].decode('utf-8', errors='ignore') if isinstance(r[0], bytes) else r[0]).lower()
+                for r in res_tables
+            }
+            if 'monedas_varianza' not in tgt_tables:
+                return 1.0
+
+            # Intentar buscar por fecha específica
+            fecha_rate = pre_fecha
+            if not fecha_rate:
+                fecha_rate = datetime.now().date()
+            
+            res_rate = conn.execute(
+                text("SELECT cotizacion FROM monedas_varianza WHERE codigo = '001' AND fecha = :fecha ORDER BY fecharegistro DESC LIMIT 1"),
+                {"fecha": fecha_rate}
+            ).first()
+            if res_rate and res_rate[0] is not None:
+                return float(res_rate[0])
+
+            # Fallback a la última registrada
+            res_rate_last = conn.execute(
+                text("SELECT cotizacion FROM monedas_varianza WHERE codigo = '001' ORDER BY fecha DESC, fecharegistro DESC LIMIT 1")
+            ).first()
+            if res_rate_last and res_rate_last[0] is not None:
+                return float(res_rate_last[0])
+                
+    except Exception as e:
+        escribir_log(f"[ADVERTENCIA] Error al consultar tasa de cambio en monedas_varianza: {e}", mostrar_pantalla=False)
+    return 1.0
 
 def migrar_producto_faltante(source, target, cod_producto):
     """
@@ -532,6 +623,7 @@ def migrar_producto_faltante(source, target, cod_producto):
         expr_inv_subgru = "i.INV_SUBGRU" if "inv_subgru" in dpinv_cols else "'000001' as INV_SUBGRU"
         expr_inv_cosadq = "i.INV_COSADQ" if "inv_cosadq" in dpinv_cols else "0.0 as INV_COSADQ"
         expr_inv_iva = "i.INV_IVA" if "inv_iva" in dpinv_cols else "0.0 as INV_IVA"
+        expr_inv_utiliz = "i.INV_UTILIZ" if "inv_utiliz" in dpinv_cols else "'' as INV_UTILIZ"
         
         if dpprecios_real and "pre_precio" in dpprecios_cols:
             expr_pre_precio = "p.PRE_PRECIO"
@@ -548,7 +640,7 @@ def migrar_producto_faltante(source, target, cod_producto):
         query_src_prod = f"""
             SELECT 
                 {expr_inv_codigo}, {expr_inv_descri}, {expr_inv_grupo}, {expr_inv_subgru}, 
-                {expr_inv_cosadq}, {expr_inv_iva}, {expr_pre_precio}, {expr_pre_undmed}
+                {expr_inv_cosadq}, {expr_inv_iva}, {expr_pre_precio}, {expr_pre_undmed}, {expr_inv_utiliz}
             FROM {dpinv_real} i
             {join_clause}
             WHERE i.INV_CODIGO = :codigo
@@ -566,6 +658,13 @@ def migrar_producto_faltante(source, target, cod_producto):
             
         row = df_src_prod.iloc[0]
         
+        # Filtrado opcional según archivo .env LEFT(INV_UTILIZ,1)='V'
+        if settings.FILTER_INV_UTILIZ_V:
+            utiliz_val = str(row.get('INV_UTILIZ') or '').strip()
+            if not utiliz_val.upper().startswith('V'):
+                escribir_log(f"[INFO] Producto {cod_producto} omitido por filtro de .env LEFT(INV_UTILIZ,1)='V' (Valor actual: '{utiliz_val}')")
+                return False
+
         # Validar y crear el grupo al vuelo si no existe en PSKLOUD
         grupo_orig = row['INV_GRUPO']
         grupo_padded = '000001'
@@ -581,7 +680,7 @@ def migrar_producto_faltante(source, target, cod_producto):
 
         # Buscar en dpinvmed las 2 primeras unidades de medida ordenadas por ime_cantid
         query_invmed = """
-            SELECT IME_UNDMED 
+            SELECT IME_UNDMED, IME_CANTID 
             FROM dpinvmed 
             WHERE IME_CODIGO = :codigo 
             ORDER BY IME_CANTID ASC
@@ -589,6 +688,7 @@ def migrar_producto_faltante(source, target, cod_producto):
         """
         unidad1 = None
         unidad2 = None
+        cntgrp = 0.0
         try:
             with source.connect() as conn:
                 res_invmed = conn.execute(text(query_invmed), {"codigo": str(row['INV_CODIGO']).strip()}).fetchall()
@@ -602,6 +702,9 @@ def migrar_producto_faltante(source, target, cod_producto):
                     if isinstance(unidad2, bytes):
                         unidad2 = unidad2.decode('utf-8', errors='ignore')
                     unidad2 = str(unidad2).strip()[0:15]
+                    
+                    cntgrp_val = res_invmed[1][1]
+                    cntgrp = float(cntgrp_val) if cntgrp_val is not None else 0.0
         except Exception as e:
             escribir_log(f"[ADVERTENCIA] Error al buscar unidades de medida en dpinvmed para {cod_producto}: {e}", mostrar_pantalla=False)
 
@@ -609,6 +712,64 @@ def migrar_producto_faltante(source, target, cod_producto):
             unidad1 = str(row['PRE_UNDMED'] or 'UND').strip()[0:15]
         if not unidad2:
             unidad2 = ""
+
+        # Buscar en dpprecios y guardar los precios correspondientes
+        precio1_val = 0.0
+        precio2_val = 0.0
+        
+        if dpprecios_real:
+            # Buscar precio para unidad1
+            query_pre1 = f"""
+                SELECT PRE_PRECIO, PRE_CODMON 
+                FROM {dpprecios_real} 
+                WHERE PRE_CODIGO = :codigo AND PRE_UNDMED = :undmed AND PRE_LISTA = 'A'
+                LIMIT 1
+            """
+            try:
+                with source.connect() as conn:
+                    res_pre1 = conn.execute(text(query_pre1), {"codigo": str(row['INV_CODIGO']).strip(), "undmed": unidad1}).first()
+                    if res_pre1:
+                        pre_precio1 = float(res_pre1[0]) if res_pre1[0] is not None else 0.0
+                        pre_codmon1 = str(res_pre1[1]).strip().upper() if res_pre1[1] is not None else 'Bs'
+                        pre_fecha1 = None
+                        
+                        if pre_codmon1 == 'USD':
+                            tasa1 = obtener_tasa_cambio(target, pre_fecha1)
+                            precio1_val = pre_precio1 * tasa1
+                        else:
+                            precio1_val = pre_precio1
+                    else:
+                        # Fallback a row['PRE_PRECIO'] si coincide la unidad de medida
+                        if str(row.get('PRE_UNDMED') or '').strip().upper() == str(unidad1).upper():
+                            precio1_val = float(row.get('PRE_PRECIO') or 0.0)
+            except Exception as e:
+                escribir_log(f"[ADVERTENCIA] Error al buscar precio1 en dpprecios para {cod_producto}: {e}", mostrar_pantalla=False)
+                if str(row.get('PRE_UNDMED') or '').strip().upper() == str(unidad1).upper():
+                    precio1_val = float(row.get('PRE_PRECIO') or 0.0)
+
+            # Buscar precio para unidad2
+            if unidad2:
+                query_pre2 = f"""
+                    SELECT PRE_PRECIO, PRE_CODMON 
+                    FROM {dpprecios_real} 
+                    WHERE PRE_CODIGO = :codigo AND PRE_UNDMED = :undmed AND PRE_LISTA = 'A'
+                    LIMIT 1
+                """
+                try:
+                    with source.connect() as conn:
+                        res_pre2 = conn.execute(text(query_pre2), {"codigo": str(row['INV_CODIGO']).strip(), "undmed": unidad2}).first()
+                        if res_pre2:
+                            pre_precio2 = float(res_pre2[0]) if res_pre2[0] is not None else 0.0
+                            pre_codmon2 = str(res_pre2[1]).strip().upper() if res_pre2[1] is not None else 'Bs'
+                            pre_fecha2 = None
+                            
+                            if pre_codmon2 == 'USD':
+                                tasa2 = obtener_tasa_cambio(target, pre_fecha2)
+                                precio2_val = pre_precio2 * tasa2
+                            else:
+                                precio2_val = pre_precio2
+                except Exception as e:
+                    escribir_log(f"[ADVERTENCIA] Error al buscar precio2 en dpprecios para {cod_producto}: {e}", mostrar_pantalla=False)
 
         is_exempt = str(row['INV_IVA']).strip().upper() == 'EX'
         prod_impuesto = 0 if is_exempt else 1
@@ -622,17 +783,23 @@ def migrar_producto_faltante(source, target, cod_producto):
             "grupo": grupo_padded,
             "subgrupo": str(row['INV_SUBGRU'] or '')[-6:].zfill(6),
             "costo": float(row['INV_COSADQ']) if pd.notna(row['INV_COSADQ']) else 0.0,
-            "precio1": float(row['PRE_PRECIO']) if pd.notna(row['PRE_PRECIO']) else 0.0,
+            "precio1": precio1_val,
+            "precio2": precio2_val,
             "unidad": unidad1,
             "unidadgrp": unidad2,
-            "usaexist": 2,
+            "cntgrp": cntgrp,
+            "empaque": 1.0,
+            "usaexist": 1,
             "impuesto": prod_impuesto,
             "impuesto1": prod_impuesto1,
             "fechacrea": datetime.now().date(),
-            "creadopor": "MIGRACION",
-            "modifpor": "MIGRACION"
+            "creadopor": "PREMIUM",
+            "modifpor": "PREMIUM"
         }
-
+        
+        # Aplicar valores por defecto desde .env si están configurados
+        new_prod_data = aplicar_valores_por_defecto('articulo', new_prod_data)
+ 
         with target.connect() as conn:
             res_articulo_cols = conn.execute(text("DESCRIBE articulo"))
             articulo_cols = {col[0].lower() for col in res_articulo_cols}
@@ -782,11 +949,22 @@ def migrar_facturas(auto=False):
             expr_direccion = "''"
             
         if all(c in dpclientes_cols for c in ["cli_area", "cli_tel1"]):
-            expr_telefonos = "CONCAT(CLI_AREA, ' ', CLI_TEL1)"
+            base_tel = "IF(CLI_AREA IS NOT NULL AND CLI_AREA != '' AND (CLI_TEL1 LIKE CONCAT(TRIM(CLI_AREA), '%') OR REPLACE(CLI_TEL1, '-', '') LIKE CONCAT(REPLACE(TRIM(CLI_AREA), '-', ''), '%')), CLI_TEL1, CONCAT(CLI_AREA, ' ', CLI_TEL1))"
         elif "cli_tel1" in dpclientes_cols:
-            expr_telefonos = "CLI_TEL1"
+            base_tel = "CLI_TEL1"
         else:
-            expr_telefonos = "''"
+            base_tel = "''"
+
+        additional_tels = []
+        for i in range(2, 6):
+            col_name = f"cli_tel{i}"
+            if col_name in dpclientes_cols:
+                additional_tels.append(f"NULLIF(TRIM({col_name.upper()}), '')")
+        
+        if additional_tels:
+            expr_telefonos = f"LEFT(CONCAT_WS(' ', NULLIF(TRIM({base_tel}), ''), {', '.join(additional_tels)}), 50)"
+        else:
+            expr_telefonos = f"LEFT({base_tel}, 50)"
             
         expr_doc_numfis = "DOC_NUMFIS" if "doc_numfis" in dpdoccli_cols else "''"
         expr_doc_fecha = "DOC_FECHA" if "doc_fecha" in dpdoccli_cols else "CURDATE()"
@@ -835,8 +1013,8 @@ def migrar_facturas(auto=False):
         expr_doc_dcto = "DOC_DCTO" if "doc_dcto" in dpdoccli_cols else "0.00"
 
         if auto:
-            where_clause_header = f"WHERE DOC_TIPDOC IN ('FAV') AND DOC_TIPTRA='D' AND CAST({expr_doc_numfis} AS UNSIGNED) >= :next_control"
-            where_clause_details = f"WHERE CAST({expr_doc_numfis} AS UNSIGNED) >= :next_control AND DOC_TIPDOC='FAV' AND MOV_INVACT=1"
+            where_clause_header = f"WHERE DOC_TIPDOC IN ('FAV') AND DOC_TIPTRA='D' AND CAST(REPLACE({expr_doc_numfis}, '-', '') AS UNSIGNED) >= :next_control"
+            where_clause_details = f"WHERE CAST(REPLACE({expr_doc_numfis}, '-', '') AS UNSIGNED) >= :next_control AND DOC_TIPDOC='FAV' AND MOV_INVACT=1"
         else:
             where_clause_header = "WHERE DOC_TIPDOC IN ('FAV') AND DOC_TIPTRA='D' AND DOC_FECHA>=:fecha_desde AND DOC_FECHA<=:fecha_hasta"
             where_clause_details = "WHERE DOC_FECHA>=:fecha_desde AND DOC_FECHA<=:fecha_hasta AND DOC_TIPDOC='FAV' AND MOV_INVACT=1"
@@ -1008,6 +1186,7 @@ def migrar_facturas(auto=False):
             query_params = {"fecha_desde": fecha_desde_str, "fecha_hasta": fecha_hasta_str}
         if doc_num_opt:
             query_params["doc_num"] = doc_num_opt
+        escribir_log(f"SQL Cabeceras:\n{query_header}\nParámetros: {query_params}")
 
         df_header = pd.read_sql_query(
             text(query_header),
@@ -1025,6 +1204,7 @@ def migrar_facturas(auto=False):
         escribir_log(f"-> Se encontraron {len(df_header)} documentos en origen.")
 
         escribir_log("Leyendo detalles de venta desde Adaptapro en lote...")
+        escribir_log(f"SQL Detalles:\n{query_details_bulk}\nParámetros: {query_params}")
         df_details_all = pd.read_sql_query(
             text(query_details_bulk),
             con=source,
@@ -1047,6 +1227,44 @@ def migrar_facturas(auto=False):
         cant_aceptados = 0
 
         escribir_log("Iniciando validaciones de consistencia...")
+        
+        # Inicializar correlativo secuencial para idvalidacion según destino
+        middle = settings.VALIDACION_MIDDLE
+        suffix = settings.VALIDACION_SUFFIX
+        current_seq = 0
+        try:
+            with target.connect() as conn:
+                res_id = conn.execute(text(
+                    "SELECT idvalidacion FROM operti WHERE idvalidacion IS NOT NULL AND idvalidacion != ''"
+                )).fetchall()
+                for r in res_id:
+                    idval = str(r[0]).strip().upper()
+                    if len(idval) == 12 and idval.endswith(suffix) and middle in idval:
+                        try:
+                            c1_c2 = int(idval[0:2])
+                            c3 = int(idval[2:3])
+                            c8_c9 = int(idval[7:9])
+                            val = c1_c2 * 1000 + c3 * 100 + c8_c9
+                            if val > current_seq:
+                                current_seq = val
+                        except ValueError:
+                            continue
+        except Exception as e:
+            escribir_log(f"[WARNING] Error al obtener ultimo idvalidacion de destino: {e}")
+
+        config_base = getattr(settings, 'VALIDACION_SEQ_BASE', 0)
+        if config_base > 0 and config_base > current_seq:
+            escribir_log(f"Usando base configurada en .env para idvalidacion: {config_base}")
+            current_seq = config_base
+
+        if current_seq == 0:
+            current_year = datetime.now().year
+            year_part = max(0, current_year - 1981)
+            current_seq = year_part * 1000 + 1
+            escribir_log(f"No se encontro idvalidacion en destino. Iniciando secuencia en {current_seq}")
+        else:
+            escribir_log(f"Secuencia inicial de idvalidacion establecida en: {current_seq}")
+
         for idx, row in df_header.iterrows():
             agencia = str(row['agencia']).strip()
             tipodoc = str(row['tipodoc']).strip()
@@ -1197,6 +1415,12 @@ def migrar_facturas(auto=False):
                 lineas_temp.append(det_dict_lower)
 
             if factura_valida:
+                current_seq += 1
+                c1_c2 = f"{current_seq // 1000:02d}"
+                c3 = str((current_seq % 1000) // 100)
+                c8_c9 = f"{current_seq % 100:02d}"
+                idval_secuencial = f"{c1_c2}{c3}{middle}{c8_c9}{suffix}".upper()
+
                 head_dict = row.to_dict()
                 head_dict_lower = {k.lower(): v for k, v in head_dict.items()}
 
@@ -1294,7 +1518,7 @@ def migrar_facturas(auto=False):
                     'imp_producc': 0.0,
                     'retencioniva': 0.0,
                     'tipopersona': 0,
-                    'idvalidacion': generar_idvalidacion(head_dict_lower.get('emision'), documento),
+                    'idvalidacion': idval_secuencial,
                     'nosujeto': 0,
                     'serialprintf': '',
                     'documentofiscal': '0 Recibida',

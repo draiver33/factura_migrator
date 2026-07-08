@@ -124,3 +124,44 @@ def sanitizar_valores_dict(d, types_dict):
                 sanitized[col] = val
                 
     return sanitized
+
+def aplicar_valores_por_defecto(table_name, data_dict):
+    """
+    Busca variables en os.environ con el prefijo DEFAULT_<tabla>_<campo> (insensible a mayúsculas/minúsculas)
+    y reemplaza o agrega el valor en data_dict, omitiendo el valor original de AdaptaPro.
+    """
+    prefix = f"DEFAULT_{table_name.upper()}_"
+    for env_key, env_val in os.environ.items():
+        env_key_upper = env_key.upper()
+        if env_key_upper.startswith(prefix):
+            field_name = env_key_upper[len(prefix):].lower()
+            # Encontrar el campo en el data_dict (de manera insensible a mayúsculas/minúsculas)
+            matched_key = None
+            for key in data_dict.keys():
+                if key.lower() == field_name:
+                    matched_key = key
+                    break
+            
+            if matched_key:
+                orig_val = data_dict[matched_key]
+                if isinstance(orig_val, float):
+                    try:
+                        data_dict[matched_key] = float(env_val)
+                    except ValueError:
+                        data_dict[matched_key] = env_val
+                elif isinstance(orig_val, int) and not isinstance(orig_val, bool):
+                    try:
+                        data_dict[matched_key] = int(env_val)
+                    except ValueError:
+                        data_dict[matched_key] = env_val
+                elif isinstance(orig_val, bool):
+                    data_dict[matched_key] = env_val.strip().lower() in ('true', '1', 's', 'yes')
+                else:
+                    data_dict[matched_key] = env_val
+                escribir_log(f"[DEFECTO] Campo {table_name}.{matched_key} sobreescrito desde .env con: {data_dict[matched_key]}", mostrar_pantalla=False)
+            else:
+                data_dict[field_name] = env_val
+                escribir_log(f"[DEFECTO] Campo nuevo {table_name}.{field_name} agregado desde .env con: {env_val}", mostrar_pantalla=False)
+                
+    return data_dict
+

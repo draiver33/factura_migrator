@@ -28,6 +28,8 @@ build/
 dist/
 *.egg-info/
 output/
+version_info.txt
+
 
 # IDE files
 .vscode/

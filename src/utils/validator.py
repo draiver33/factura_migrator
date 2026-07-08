@@ -24,6 +24,8 @@ def validar_tablas_destino(engine, target_system):
         from config.settings import settings
         if settings.MIGRATE_RETENCIONES_IVA_VENTAS:
             required_tables.append("dpdocclirti")
+        if settings.MIGRATE_RETENCIONES_ISLR_VENTAS:
+            required_tables.append("dpdoccliislr")
     elif target_system.strip().upper() == "PSKLOUD":
         required_tables = [
             "cliempre", 

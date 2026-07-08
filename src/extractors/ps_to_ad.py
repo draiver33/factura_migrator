@@ -638,6 +638,8 @@ def migrar_facturas(auto=False):
     vendedores_creados = []
     cuentas_a_insertar = []
     retenciones_a_insertar = []
+    retenciones_islr_a_insertar = []
+    igtf_records_a_insertar = []
     
     clientes_actualizados = []
     productos_actualizados = []
@@ -737,16 +739,33 @@ def migrar_facturas(auto=False):
         clientes_set, productos_set, documentos_set, grupos_set, vendedores_set = cargar_catalogos_destino(target)
 
         # Cargar retenciones ya existentes para evitar duplicados, y buscar el próximo correlativo RTI
-        retenciones_existentes = set()
+        retenciones_existentes_doc = set()
+        retenciones_existentes_numcli = set()
         next_rti_num = 1
+        next_rvi_num = 1
         if settings.MIGRATE_RETENCIONES_IVA_VENTAS:
             try:
                 with target.connect() as conn:
-                    # Cargar existentes (filtrando por RTI_TIPDOC = 'FAV')
-                    res_rtis = conn.execute(text("SELECT RTI_NUMERO FROM dpdocclirti WHERE RTI_TIPDOC = 'FAV'")).fetchall()
+                    # Cargar existentes (todas las retenciones) por tipo + número y por comprobante (numcli)
+                    res_rtis = conn.execute(text("SELECT RTI_TIPDOC, RTI_NUMERO, RTI_NUMCLI, RTI_DOCTIP FROM dpdocclirti")).fetchall()
                     for r in res_rtis:
-                        r0 = (r[0].decode('utf-8', errors='ignore') if isinstance(r[0], bytes) else r[0]) if r[0] else ""
-                        retenciones_existentes.add(r0.strip().upper())
+                        tip = (r[0].decode('utf-8', errors='ignore') if isinstance(r[0], bytes) else r[0]) if r[0] else ""
+                        num = (r[1].decode('utf-8', errors='ignore') if isinstance(r[1], bytes) else r[1]) if r[1] else ""
+                        numcli = (r[2].decode('utf-8', errors='ignore') if isinstance(r[2], bytes) else r[2]) if r[2] else ""
+                        doctip = (r[3].decode('utf-8', errors='ignore') if isinstance(r[3], bytes) else r[3]) if r[3] else ""
+                        
+                        tip_str = tip.strip().upper()
+                        num_str = num.strip().upper()
+                        doctip_str = doctip.strip().upper()
+                        numcli_str = numcli.strip().upper()
+                        
+                        if num_str:
+                            if tip_str:
+                                retenciones_existentes_doc.add((tip_str, num_str))
+                            if doctip_str:
+                                retenciones_existentes_doc.add((doctip_str, num_str))
+                        if numcli_str:
+                            retenciones_existentes_numcli.add(numcli_str)
                     
                     # Buscar el número de RTI máximo
                     res_max = conn.execute(text("SELECT DOC_NUMERO FROM dpdoccli WHERE DOC_TIPDOC = 'RTI' AND DOC_NUMERO IS NOT NULL AND DOC_NUMERO != ''")).fetchall()
@@ -761,10 +780,99 @@ def migrar_facturas(auto=False):
                             nums.append(int(digits))
                     if nums:
                         next_rti_num = max(nums) + 1
+                    
+                    # Buscar el número de RVI máximo
+                    res_max_rvi = conn.execute(text("SELECT DOC_NUMERO FROM dpdoccli WHERE DOC_TIPDOC = 'RVI' AND DOC_NUMERO IS NOT NULL AND DOC_NUMERO != ''")).fetchall()
+                    nums_rvi = []
+                    for r in res_max_rvi:
+                        val = r[0]
+                        if isinstance(val, bytes):
+                            val = val.decode('utf-8', errors='ignore')
+                        val_str = str(val).strip()
+                        digits = ''.join(c for c in val_str if c.isdigit())
+                        if digits:
+                            nums_rvi.append(int(digits))
+                    if nums_rvi:
+                        next_rvi_num = max(nums_rvi) + 1
+                        
                 console.print(f"[bold green]Último número de RTI en AdaptaPro: {next_rti_num - 1 if nums else 0}. Próximo a migrar: {next_rti_num}[/]")
+                console.print(f"[bold green]Último número de RVI en AdaptaPro: {next_rvi_num - 1 if nums_rvi else 0}. Próximo a migrar: {next_rvi_num}[/]")
                 escribir_log(f"Último número de RTI en AdaptaPro: {next_rti_num - 1 if nums else 0}. Próximo: {next_rti_num}")
+                escribir_log(f"Último número de RVI en AdaptaPro: {next_rvi_num - 1 if nums_rvi else 0}. Próximo: {next_rvi_num}")
             except Exception as e:
                 escribir_log(f"[WARNING] Error al inicializar datos de retenciones desde destino: {e}")
+
+        # Cargar tabla retenc para descripciones de retención de ISLR
+        retenc_map = {}
+        if settings.MIGRATE_RETENCIONES_ISLR_VENTAS:
+            try:
+                with source.connect() as conn:
+                    res_ret = conn.execute(text("SELECT codigo, descrip FROM retenc")).fetchall()
+                    for r in res_ret:
+                        cod_str = str(r[0]).strip()
+                        desc_str = str(r[1]).strip()
+                        retenc_map[cod_str] = desc_str
+                escribir_log(f"[INFO] Se cargaron {len(retenc_map)} descripciones desde la tabla retenc.")
+            except Exception as e:
+                escribir_log(f"[WARNING] No se pudo cargar la tabla retenc de origen: {e}")
+
+        # Cargar retenciones de ISLR existentes y buscar correlativo de RET
+        retenciones_islr_existentes = set()
+        next_ret_num = 1
+        
+        # Buscar el número de ITF máximo en el destino
+        next_itf_num = 1
+        try:
+            with target.connect() as conn:
+                res_max_itf = conn.execute(text("SELECT DOC_NUMERO FROM dpdoccli WHERE DOC_TIPDOC = 'ITF' AND DOC_NUMERO IS NOT NULL AND DOC_NUMERO != ''")).fetchall()
+                nums_itf = []
+                for r in res_max_itf:
+                    val = r[0]
+                    if isinstance(val, bytes):
+                        val = val.decode('utf-8', errors='ignore')
+                    val_str = str(val).strip()
+                    digits = ''.join(c for c in val_str if c.isdigit())
+                    if digits:
+                        nums_itf.append(int(digits))
+                if nums_itf:
+                    next_itf_num = max(nums_itf) + 1
+            console.print(f"[bold green]Último número de ITF en AdaptaPro: {next_itf_num - 1 if nums_itf else 0}. Próximo a migrar: {next_itf_num}[/]")
+            escribir_log(f"Último número de ITF en AdaptaPro: {next_itf_num - 1 if nums_itf else 0}. Próximo: {next_itf_num}")
+        except Exception as e:
+            escribir_log(f"[WARNING] Error al inicializar datos de ITF desde destino: {e}")
+        if settings.MIGRATE_RETENCIONES_ISLR_VENTAS:
+            try:
+                with target.connect() as conn:
+                    # Cargar existentes (ISLR) por tipo + número
+                    res_islrs = conn.execute(text("SELECT RXC_TIPDOC, RXC_NUMDOC FROM dpdoccliislr")).fetchall()
+                    for r in res_islrs:
+                        tip = (r[0].decode('utf-8', errors='ignore') if isinstance(r[0], bytes) else r[0]) if r[0] else ""
+                        num = (r[1].decode('utf-8', errors='ignore') if isinstance(r[1], bytes) else r[1]) if r[1] else ""
+                        
+                        tip_str = tip.strip().upper()
+                        num_str = num.strip().upper()
+                        
+                        if num_str and tip_str:
+                            retenciones_islr_existentes.add((tip_str, num_str))
+                    
+                    # Buscar el número de RET máximo
+                    res_max_ret = conn.execute(text("SELECT DOC_NUMERO FROM dpdoccli WHERE DOC_TIPDOC = 'RET' AND DOC_NUMERO IS NOT NULL AND DOC_NUMERO != ''")).fetchall()
+                    nums_ret = []
+                    for r in res_max_ret:
+                        val = r[0]
+                        if isinstance(val, bytes):
+                            val = val.decode('utf-8', errors='ignore')
+                        val_str = str(val).strip()
+                        digits = ''.join(c for c in val_str if c.isdigit())
+                        if digits:
+                            nums_ret.append(int(digits))
+                    if nums_ret:
+                        next_ret_num = max(nums_ret) + 1
+                        
+                console.print(f"[bold green]Último número de RET (ISLR) en AdaptaPro: {next_ret_num - 1 if nums_ret else 0}. Próximo a migrar: {next_ret_num}[/]")
+                escribir_log(f"Último número de RET (ISLR) en AdaptaPro: {next_ret_num - 1 if nums_ret else 0}. Próximo: {next_ret_num}")
+            except Exception as e:
+                escribir_log(f"[WARNING] Error al inicializar datos de retenciones ISLR desde destino: {e}")
 
         # Cargar tasas de tasabcv de Adaptapro (destino) si existe
         tasabcv_rates = {}
@@ -808,9 +916,35 @@ def migrar_facturas(auto=False):
         dpdoccli_col_types = {k.upper(): v for k, v in dpdoccli_col_types.items()}
         dpdoccli_cols = set(dpdoccli_col_types.keys())
 
+        def asignar_factor_referencial(head_dict, row):
+            val_factor = float(row.get('factorreferencial') or 1.0)
+            if val_factor == 1.0 or val_factor == 0.0:
+                doc_date_str = pd.to_datetime(row.get('DOC_FECHA')).strftime('%Y-%m-%d') if pd.notna(row.get('DOC_FECHA')) else None
+                if doc_date_str and doc_date_str in tasabcv_rates:
+                    val_factor = tasabcv_rates[doc_date_str]
+                else:
+                    val_factor = 1.0000
+
+            if 'DOC_VALCA2' in dpdoccli_cols:
+                head_dict['DOC_VALCA2'] = val_factor
+                if 'DOC_VALCAM' in dpdoccli_cols:
+                    head_dict['DOC_VALCAM'] = 1.0
+            else:
+                if 'DOC_VALCAM' in dpdoccli_cols:
+                    head_dict['DOC_VALCAM'] = val_factor
+            return val_factor
+
         real_dpdocclicta, dpdocclicta_col_types = obtener_columnas_y_tipos(target, 'dpdocclicta')
         dpdocclicta_col_types = {k.upper(): v for k, v in dpdocclicta_col_types.items()}
         dpdocclicta_cols = set(dpdocclicta_col_types.keys())
+
+        real_dpdocfpitf, dpdocfpitf_col_types = obtener_columnas_y_tipos(target, 'dpdocfpitf')
+        if real_dpdocfpitf:
+            dpdocfpitf_col_types = {k.upper(): v for k, v in dpdocfpitf_col_types.items()}
+            dpdocfpitf_cols = set(dpdocfpitf_col_types.keys())
+        else:
+            dpdocfpitf_col_types = {}
+            dpdocfpitf_cols = set()
 
         # Obtener la fecha mínima para la migración de retenciones en modo automático
         min_auto_date = control_date_str
@@ -820,7 +954,7 @@ def migrar_facturas(auto=False):
                     query_min_date = """
                         SELECT MIN(emision) 
                         FROM operti 
-                        WHERE CAST(orden AS UNSIGNED) >= :next_control 
+                        WHERE CAST(REPLACE(orden, '-', '') AS UNSIGNED) >= :next_control 
                           AND estatusdoc != '9' 
                           AND tipodoc IN ('FAC', 'N/D', 'N/C')
                     """
@@ -834,16 +968,35 @@ def migrar_facturas(auto=False):
             except Exception as e:
                 escribir_log(f"[WARNING] Error al obtener fecha mínima para retenciones en auto-migración: {e}")
 
+        # Verificar si existe el campo factorreferencial en la tabla operti de origen
+        has_factorreferencial = False
+        has_igtf_fields = False
+        try:
+            _, operti_cols_dict = obtener_columnas_y_tipos(source, 'operti')
+            if 'FACTORREFERENCIAL' in operti_cols_dict:
+                has_factorreferencial = True
+                escribir_log("[INFO] El campo 'factorreferencial' existe en la tabla 'operti' de origen.")
+            else:
+                escribir_log("[INFO] El campo 'factorreferencial' NO existe en la tabla 'operti' de origen. Se usará valor por defecto 1.0.")
+                
+            if 'PRC_IGTF_6687' in operti_cols_dict and 'BASE_IGTF_6687' in operti_cols_dict and 'MONTO_IGTF_6687' in operti_cols_dict:
+                has_igtf_fields = True
+                escribir_log("[INFO] Los campos de IGTF (prc_igtf_6687, base_igtf_6687, monto_igtf_6687) existen en la tabla 'operti' de origen.")
+            else:
+                escribir_log("[INFO] Los campos de IGTF NO existen en la tabla 'operti' de origen.")
+        except Exception as e:
+            escribir_log(f"[WARNING] Error al verificar columnas de operti en origen: {e}")
+
         if auto:
             where_clause_header = """
                 WHERE estatusdoc != '9'
                   AND (
-                      (tipodoc IN ('FAC', 'N/D', 'N/C') AND CAST(orden AS UNSIGNED) >= :next_control)
+                      (tipodoc IN ('FAC', 'N/D', 'N/C') AND CAST(REPLACE(orden, '-', '') AS UNSIGNED) >= :next_control)
                       OR
                       (:migrate_ret = 1 AND tipodoc = 'RET' AND emision >= :min_auto_date)
                   )
             """
-            where_clause_details = "WHERE CAST(operti.orden AS UNSIGNED) >= :next_control AND operti.estatusdoc != '9' AND operti.tipodoc = 'FAC'"
+            where_clause_details = "WHERE CAST(REPLACE(operti.orden, '-', '') AS UNSIGNED) >= :next_control AND operti.estatusdoc != '9' AND operti.tipodoc = 'FAC'"
         else:
             where_clause_header = """
                 WHERE emision BETWEEN :fecha_desde AND :fecha_hasta
@@ -856,6 +1009,9 @@ def migrar_facturas(auto=False):
             """
             where_clause_details = "WHERE operti.emision BETWEEN :fecha_desde AND :fecha_hasta AND operti.estatusdoc != '9' AND operti.tipodoc = 'FAC'"
 
+        select_factorref = "factorreferencial" if has_factorreferencial else "1.0 as factorreferencial"
+        select_igtf = "prc_igtf_6687, base_igtf_6687, monto_igtf_6687" if has_igtf_fields else "0.0 as prc_igtf_6687, 0.0 as base_igtf_6687, 0.0 as monto_igtf_6687"
+
         query_header = f"""
             SELECT 
                 agencia, tipodoc, documento, codcliente,
@@ -867,13 +1023,13 @@ def migrar_facturas(auto=False):
                 'Bs' as DOC_CODMON, totalfinal as DOC_NETO, 0 as DOC_DCTO, '00000001' AS DOC_CENCOS,
                 totimpuest as DOC_MTOIVA, IF(tipodoc='N/D' OR (tipodoc='N/C' AND totbruto=0), totneto, totbruto) as DOC_BASNET, vence as DOC_FCHVEN, 'AC' as DOC_ESTADO,
                 1 AS DOC_ACT, IF(diascred>0,'CREDITO','CONTADO') AS DOC_CONDIC, diascred as DOC_PLAZO,
-                factorreferencial as DOC_VALCA2, 'N' as DOC_ZONANL, 'D' as DOC_TIPTRA, '000' as DOC_USUARI,
+                {select_factorref}, {select_igtf}, 'N' as DOC_ZONANL, 'D' as DOC_TIPTRA, '000' as DOC_USUARI,
                 RIGHT(fechayhora,8) DOC_HORA, 'N' AS DOC_DESTIN, 0 AS DOC_ANUFIS,
                 IF(tipodoc='FAC' OR (tipodoc='N/C' AND tipo_nc='DEV'), 'V', 'D') as DOC_DOCORG, 1 AS DOC_IMPRES, '000000000000' AS DOC_CODTER,            
                 'A' AS DOC_SERFIS, 'Libre' AS DOC_MODFIS, recepcion AS DOC_FCHREC,
                 IF(tipodoc='FAC' OR COALESCE(referencia, '') = '', '', LPAD(TRIM(referencia), 10, '0')) as DOC_FACAFE,
                 notas as DOC_NOTAS,
-                referencia, tipo_nc, aplicadoa, refmanual, totbruto, totneto, totalfinal
+                referencia, tipo_nc, aplicadoa, refmanual, totbruto, totneto, totalfinal, codigoret
             FROM operti 
             {where_clause_header}
         """
@@ -903,21 +1059,24 @@ def migrar_facturas(auto=False):
         query_details_bulk += "\n            ORDER BY opermv.agencia, opermv.documento, opermv.codigo"
 
         escribir_log("Leyendo documentos de venta desde el origen...")
+        migrate_ret_any = 1 if (settings.MIGRATE_RETENCIONES_IVA_VENTAS or settings.MIGRATE_RETENCIONES_ISLR_VENTAS) else 0
         if auto:
             query_params = {
                 "next_control": next_control,
                 "min_auto_date": min_auto_date or '9999-12-31',
-                "migrate_ret": 1 if settings.MIGRATE_RETENCIONES_IVA_VENTAS else 0
+                "migrate_ret": migrate_ret_any
             }
         else:
             query_params = {
                 "fecha_desde": fecha_desde_str,
                 "fecha_hasta": fecha_hasta_str,
-                "migrate_ret": 1 if settings.MIGRATE_RETENCIONES_IVA_VENTAS else 0
+                "migrate_ret": migrate_ret_any
             }
         if doc_num_opt:
             query_params["doc_num"] = doc_num_opt
 
+        escribir_log("Leyendo documentos de venta desde PSKLOUD (origen)...")
+        escribir_log(f"SQL Cabeceras:\n{query_header}\nParámetros: {query_params}")
         df_header = pd.read_sql_query(
             text(query_header),
             con=source,
@@ -933,7 +1092,33 @@ def migrar_facturas(auto=False):
 
         escribir_log(f"-> Se encontraron {len(df_header)} documentos en origen.")
 
+        # Cargar mapeo de operti_diferencial para retenciones de IVA
+        operti_dif_map = {}
+        try:
+            # Obtener los valores únicos de aplicadoa para las retenciones
+            ret_docs = df_header[df_header['tipodoc'] == 'RET']
+            if not ret_docs.empty:
+                aplicadoa_list = ret_docs['aplicadoa'].dropna().astype(str).str.strip().unique().tolist()
+                aplicadoa_list = [val for val in aplicadoa_list if val]
+                if aplicadoa_list:
+                    in_placeholders = ", ".join([f":ap_{i}" for i in range(len(aplicadoa_list))])
+                    query_dif = f"SELECT documento, tipodoc FROM operti_diferencial WHERE documento IN ({in_placeholders})"
+                    params_dif = {f"ap_{i}": val for i, val in enumerate(aplicadoa_list)}
+                    
+                    with source.connect() as conn_src:
+                        res_dif = conn_src.execute(text(query_dif), params_dif).fetchall()
+                        for doc_val, tip_val in res_dif:
+                            if doc_val and tip_val:
+                                doc_str = (doc_val.decode('utf-8', errors='ignore') if isinstance(doc_val, bytes) else str(doc_val)).strip()
+                                tip_str = (tip_val.decode('utf-8', errors='ignore') if isinstance(tip_val, bytes) else str(tip_val)).strip()
+                                operti_dif_map[doc_str.upper()] = tip_str.upper()
+                                operti_dif_map[doc_str.lstrip('0').upper()] = tip_str.upper()
+                    escribir_log(f"[INFO] Se cargaron {len(operti_dif_map)} referencias desde operti_diferencial.")
+        except Exception as e:
+            escribir_log(f"[WARNING] No se pudo cargar operti_diferencial: {e}")
+
         escribir_log("Leyendo detalles de venta desde el origen en lote...")
+        escribir_log(f"SQL Detalles:\n{query_details_bulk}\nParámetros: {query_params}")
         df_details_all = pd.read_sql_query(
             text(query_details_bulk),
             con=source,
@@ -1023,171 +1208,381 @@ def migrar_facturas(auto=False):
             doc_numero = row['DOC_NUMERO'].strip()
             codcliente = str(row['DOC_CODIGO']).strip()
 
-            # --- NUEVA SECCIÓN: MIGRAR RETENCIONES DE IVA ---
+            # --- NUEVA SECCIÓN: MIGRAR RETENCIONES ---
             if tipodoc.strip().upper() == 'RET':
-                referencia_clean = str(row.get('referencia', '') or '').strip().upper()
-                aplicadoa_clean = str(row.get('aplicadoa', '') or '').strip().zfill(10).upper()
+                is_iva_ret = str(documento).strip().startswith('*')
                 
-                # Evitar duplicados usando el número de factura aplicada
-                if aplicadoa_clean in retenciones_existentes:
-                    cant_omitidos_duplicados += 1
-                    escribir_log(f"OMITIDO (Ya existe en destino) - Retención para Factura: {aplicadoa_clean}", mostrar_pantalla=False)
+                if is_iva_ret:
+                    if not settings.MIGRATE_RETENCIONES_IVA_VENTAS:
+                        continue
+                        
+                    referencia_clean = str(row.get('referencia', '') or '').strip().upper()
+                    aplicadoa_clean = str(row.get('aplicadoa', '') or '').strip().zfill(10).upper()
+                    
+                    # Determinar rti_tipdoc priorizando el campo tipo_nc del propio documento RET
+                    ret_tipo_nc = str(row.get('tipo_nc', '') or '').strip().upper()
+                    if ret_tipo_nc in ['N/C', 'CRE']:
+                        rti_tipdoc = 'CRE'
+                    else:
+                        tipodoc_orig = None
+                        aplicadoa_upper = aplicadoa_clean.upper()
+                        if operti_dif_map:
+                            tipodoc_orig = operti_dif_map.get(aplicadoa_upper) or operti_dif_map.get(aplicadoa_upper.lstrip('0'))
+                        
+                        rti_tipdoc = 'CRE'
+                        if tipodoc_orig:
+                            if tipodoc_orig == 'FAC':
+                                rti_tipdoc = 'FAV'
+                            elif tipodoc_orig == 'N/C':
+                                rti_tipdoc = 'CRE'
+                            elif tipodoc_orig == 'N/D':
+                                rti_tipdoc = 'DEB'
+                            elif tipodoc_orig in ['FAV', 'CRE', 'DEB']:
+                                rti_tipdoc = tipodoc_orig
+    
+                    # Evitar duplicados usando la combinación de (tipo_doc_aplicado, numero_aplicado) o el número de comprobante
+                    is_duplicate = False
+                    if (rti_tipdoc, aplicadoa_clean) in retenciones_existentes_doc:
+                        is_duplicate = True
+                    elif referencia_clean and referencia_clean in retenciones_existentes_numcli:
+                        is_duplicate = True
+    
+                    if is_duplicate:
+                        cant_omitidos_duplicados += 1
+                        escribir_log(f"OMITIDO (Ya existe en destino) - Retención Comprobante: {referencia_clean} para Doc ({rti_tipdoc}): {aplicadoa_clean}", mostrar_pantalla=False)
+                        continue
+    
+                    if codcliente.upper() not in clientes_actualizados_set:
+                        nombre_creado = migrar_cliente_faltante(source, target, codcliente)
+                        if nombre_creado:
+                            clientes_actualizados_set.add(codcliente.upper())
+                            clientes_set.add(codcliente.upper())
+                            if nombre_creado == 'Actualizado':
+                                clientes_actualizados.append(codcliente)
+                            elif nombre_creado != 'Existente':
+                                clientes_creados.append((codcliente, nombre_creado))
+                        else:
+                            cant_omitidos_cliente += 1
+                            escribir_log(f"[ADVERTENCIA] OMITIDO (Cliente no existe en destino y no pudo crearse) - Cliente: {codcliente} | Retención Comprobante: {referencia_clean}")
+                            continue
+    
+                    # Determinar si es RTI o RVI
+                    if rti_tipdoc == 'CRE':
+                        doc_tipo_ret = 'RVI'
+                        doc_numero = str(next_rvi_num).zfill(10)
+                        next_rvi_num += 1
+                    else:
+                        doc_tipo_ret = 'RTI'
+                        doc_numero = str(next_rti_num).zfill(10)
+                        next_rti_num += 1
+    
+                    # Buscar el vendedor y sucursal del documento asociado (FAV, CRE, DEB)
+                    vendedor_asociado = "000001"
+                    sucursal_asociada = "000001"
+                    try:
+                        found_in_batch = False
+                        for h in headers_a_insertar:
+                            if h.get('DOC_TIPDOC') == rti_tipdoc and h.get('DOC_NUMERO') == aplicadoa_clean:
+                                vendedor_asociado = h.get('DOC_CODVEN', '000001')
+                                sucursal_asociada = h.get('DOC_CODSUC', '000001')
+                                found_in_batch = True
+                                break
+                        
+                        if not found_in_batch:
+                            res_fac = conn_target.execute(
+                                text("SELECT DOC_CODVEN, DOC_CODSUC FROM dpdoccli WHERE DOC_TIPDOC = :tipdoc AND DOC_NUMERO = :fac_num"),
+                                {"tipdoc": rti_tipdoc, "fac_num": aplicadoa_clean}
+                            ).first()
+                            if res_fac:
+                                vendedor_asociado = res_fac[0] or "000001"
+                                sucursal_asociada = res_fac[1] or "000001"
+                    except Exception as e:
+                        escribir_log(f"[WARNING] Error buscando documento asociado {aplicadoa_clean} ({rti_tipdoc}) para la retención: {e}")
+    
+                    # Armar el encabezado de dpdoccli para el documento RTI
+                    head_dict = row.to_dict()
+                    for col in ['agencia', 'tipodoc', 'documento', 'codcliente']:
+                        head_dict.pop(col, None)
+    
+                    head_dict['DOC_NUMERO'] = doc_numero
+                    head_dict['DOC_TIPDOC'] = doc_tipo_ret
+                    head_dict['DOC_CODVEN'] = vendedor_asociado
+                    head_dict['DOC_CODSUC'] = sucursal_asociada
+                    
+                    # Monto de la retención
+                    monto_ret = abs(float(row.get('totpagos') or row.get('totalfinal') or 0.0))
+                    head_dict['DOC_NETO'] = monto_ret
+                    head_dict['DOC_DCTO'] = 0.00
+                    head_dict['DOC_RECARG'] = 0.00
+                    head_dict['DOC_OTROS'] = 0.00
+                    head_dict['DOC_CENCOS'] = '00000001'
+                    head_dict['DOC_CODMON'] = 'Bs'
+                    head_dict['DOC_CONDIC'] = 'CONTADO'
+                    head_dict['DOC_PLAZO'] = 0
+                    head_dict['DOC_FCHVEN'] = row.get('DOC_FCHVEN') or row.get('DOC_FECHA')
+                    head_dict['DOC_HORA'] = row.get('DOC_HORA') or datetime.now().strftime("%H:%M:%S")
+                    head_dict['DOC_IMPOTR'] = 0.00
+                    
+                    factor_ref = asignar_factor_referencial(head_dict, row)
+                        
+                    head_dict['DOC_NUMMEM'] = 0
+                    head_dict['DOC_FAVORI'] = 0
+                    head_dict['DOC_ESTADO'] = 'AC'
+                    head_dict['DOC_TIPTRA'] = 'D'
+                    head_dict['DOC_RECNUM'] = ''
+                    head_dict['DOC_CXC'] = -1
+                    head_dict['DOC_NUMFIS'] = str(row.get('DOC_NUMFIS') or '').strip()
+                    head_dict['DOC_DESTIN'] = 'N'
+                    head_dict['DOC_CODTRA'] = '000001'
+                    head_dict['DOC_USUARI'] = '001'
+                    head_dict['DOC_DESCCO'] = ''
+                    head_dict['DOC_ACT'] = 1
+                    head_dict['DOC_SERFIS'] = 'A'
+                    head_dict['DOC_NUMPAG'] = 1
+                    head_dict['DOC_MODFIS'] = 'Libre'
+                    head_dict['DOC_FACAFE'] = aplicadoa_clean
+                    head_dict['DOC_FCHREC'] = '0000-00-00'
+                    head_dict['DOC_MTOCOM'] = 0.00
+                    head_dict['DOC_CBTNUM'] = '00000001'
+                    head_dict['DOC_ANUFIS'] = 0
+                    head_dict['DOC_NUMPER'] = ''
+                    head_dict['DOC_ZONANL'] = 'N'
+                    head_dict['DOC_DOCORG'] = 'R'
+                    head_dict['DOC_GIRNUM'] = ''
+                    head_dict['DOC_TIPAFE'] = ''
+                    head_dict['DOC_IMPRES'] = 0
+                    head_dict['DOC_INVMON'] = 0
+                    head_dict['DOC_CREREC'] = 0
+                    head_dict['DOC_NUMGTR'] = ''
+                    head_dict['DOC_BASNET'] = 0.00
+                    head_dict['DOC_PLAEXP'] = ''
+                    head_dict['DOC_EXPEXP'] = ''
+                    head_dict['DOC_MTOIVA'] = monto_ret
+                    head_dict['DOC_SUCCLI'] = ''
+                    head_dict['DOC_NUMIMP'] = 0
+                    head_dict['DOC_ASODOC'] = ''
+                    head_dict['DOC_CODTER'] = '000000000000'
+                    head_dict['DOC_FILMAI'] = 0
+                    head_dict['DOC_MTOEXE'] = 0.00
+                    head_dict['DOC_TIPORG'] = ''
+                    head_dict['DOC_CODPER'] = ''
+                    head_dict['DOC_IVAREB'] = 0.00
+                    
+                    iva_bas = float(row.get('totneto') or 0.0)
+                    head_dict['DOC_IVABAS'] = iva_bas
+                    head_dict['DOC_BASITF'] = 0.00
+                    head_dict['DOC_DI'] = 0.00
+                    head_dict['DOC_MTOITF'] = 0.00
+                    head_dict['DOC_PORITF'] = 0.00
+    
+                    headers_a_insertar.append(head_dict)
+    
+                    # Armar el detalle para dpdocclirti
+                    porc_ret = 75.00
+                    if iva_bas > 0:
+                        porc_ret = round((monto_ret / iva_bas) * 100, 2)
+    
+                    ret_dict = {
+                        'RTI_NUMTRA': '',
+                        'RTI_TIPDOC': rti_tipdoc,
+                        'RTI_NUMERO': aplicadoa_clean,
+                        'RTI_PORCEN': porc_ret,
+                        'RTI_CODSUC': sucursal_asociada,
+                        'RTI_DOCTIP': doc_tipo_ret,
+                        'RTI_DOCNUM': doc_numero,
+                        'RTI_FECHA': row.get('DOC_FECHA'),
+                        'RTI_CONTAB': '',
+                        'RTI_TIPTRA': 'D',
+                        'RTI_NUMCLI': referencia_clean,
+                        'RTI_FCHDEC': row.get('DOC_FECHA')
+                    }
+                    retenciones_a_insertar.append(ret_dict)
+                    retenciones_existentes_doc.add((rti_tipdoc, aplicadoa_clean))
+                    if referencia_clean:
+                        retenciones_existentes_numcli.add(referencia_clean)
+    
+                    cant_aceptados += 1
+                    escribir_log(f"ACEPTADO ({doc_tipo_ret}) - Comprobante: {referencia_clean} | Factura: {aplicadoa_clean} | Monto: {monto_ret} | Porcentaje: {porc_ret}%", mostrar_pantalla=False)
                     continue
 
-                if codcliente.upper() not in clientes_actualizados_set:
-                    nombre_creado = migrar_cliente_faltante(source, target, codcliente)
-                    if nombre_creado:
-                        clientes_actualizados_set.add(codcliente.upper())
-                        clientes_set.add(codcliente.upper())
-                        if nombre_creado == 'Actualizado':
-                            clientes_actualizados.append(codcliente)
-                        elif nombre_creado != 'Existente':
-                            clientes_creados.append((codcliente, nombre_creado))
-                    else:
-                        cant_omitidos_cliente += 1
-                        escribir_log(f"[ADVERTENCIA] OMITIDO (Cliente no existe en destino y no pudo crearse) - Cliente: {codcliente} | Retención Comprobante: {referencia_clean}")
+                else:
+                    # ISLR retention logic
+                    if not settings.MIGRATE_RETENCIONES_ISLR_VENTAS:
                         continue
-                
-                # Determinar número de documento RTI correlativo en destino
-                doc_numero = str(next_rti_num).zfill(10)
-                next_rti_num += 1
-
-                # Buscar el vendedor y sucursal de la factura asociada
-                vendedor_asociado = "000001"
-                sucursal_asociada = "000001"
-                try:
-                    found_in_batch = False
-                    for h in headers_a_insertar:
-                        if h.get('DOC_TIPDOC') == 'FAV' and h.get('DOC_NUMERO') == aplicadoa_clean:
-                            vendedor_asociado = h.get('DOC_CODVEN', '000001')
-                            sucursal_asociada = h.get('DOC_CODSUC', '000001')
-                            found_in_batch = True
-                            break
+                        
+                    referencia_clean = str(row.get('referencia', '') or '').strip().upper()
+                    aplicadoa_clean = str(row.get('aplicadoa', '') or '').strip().zfill(10).upper()
                     
-                    if not found_in_batch:
-                        res_fac = conn_target.execute(
-                            text("SELECT DOC_CODVEN, DOC_CODSUC FROM dpdoccli WHERE DOC_TIPDOC = 'FAV' AND DOC_NUMERO = :fac_num"),
-                            {"fac_num": aplicadoa_clean}
-                        ).first()
-                        if res_fac:
-                            vendedor_asociado = res_fac[0] or "000001"
-                            sucursal_asociada = res_fac[1] or "000001"
-                except Exception as e:
-                    escribir_log(f"[WARNING] Error buscando factura asociada {aplicadoa_clean} para la retención: {e}")
+                    # En el caso de ISLR, RXC_TIPDOC siempre es 'FAV'
+                    rxc_tipdoc = 'FAV'
 
-                # Armar el encabezado de dpdoccli para el documento RTI
-                head_dict = row.to_dict()
-                for col in ['agencia', 'tipodoc', 'documento', 'codcliente']:
-                    head_dict.pop(col, None)
+                    # Evitar duplicados
+                    if (rxc_tipdoc, aplicadoa_clean) in retenciones_islr_existentes:
+                        cant_omitidos_duplicados += 1
+                        escribir_log(f"OMITIDO (Ya existe en destino) - Retención ISLR para Doc ({rxc_tipdoc}): {aplicadoa_clean}", mostrar_pantalla=False)
+                        continue
 
-                head_dict['DOC_NUMERO'] = doc_numero
-                head_dict['DOC_CODVEN'] = vendedor_asociado
-                head_dict['DOC_CODSUC'] = sucursal_asociada
-                
-                # Monto de la retención
-                monto_ret = abs(float(row.get('totpagos') or row.get('totalfinal') or 0.0))
-                head_dict['DOC_NETO'] = monto_ret
-                head_dict['DOC_DCTO'] = 0.00
-                head_dict['DOC_RECARG'] = 0.00
-                head_dict['DOC_OTROS'] = 0.00
-                head_dict['DOC_CENCOS'] = '00000001'
-                head_dict['DOC_CODMON'] = 'Bs'
-                head_dict['DOC_CONDIC'] = 'CONTADO'
-                head_dict['DOC_PLAZO'] = 0
-                head_dict['DOC_FCHVEN'] = row.get('DOC_FCHVEN') or row.get('DOC_FECHA')
-                head_dict['DOC_HORA'] = row.get('DOC_HORA') or datetime.now().strftime("%H:%M:%S")
-                head_dict['DOC_IMPOTR'] = 0.00
-                
-                factor_ref = float(row.get('DOC_VALCA2') or 1.0)
-                if factor_ref == 1.0 or factor_ref == 0.0:
-                    doc_date_str = pd.to_datetime(row.get('DOC_FECHA')).strftime('%Y-%m-%d') if pd.notna(row.get('DOC_FECHA')) else None
-                    if doc_date_str and doc_date_str in tasabcv_rates:
-                        factor_ref = tasabcv_rates[doc_date_str]
+                    if codcliente.upper() not in clientes_actualizados_set:
+                        nombre_creado = migrar_cliente_faltante(source, target, codcliente)
+                        if nombre_creado:
+                            clientes_actualizados_set.add(codcliente.upper())
+                            clientes_set.add(codcliente.upper())
+                            if nombre_creado == 'Actualizado':
+                                clientes_actualizados.append(codcliente)
+                            elif nombre_creado != 'Existente':
+                                clientes_creados.append((codcliente, nombre_creado))
+                        else:
+                            cant_omitidos_cliente += 1
+                            escribir_log(f"[ADVERTENCIA] OMITIDO (Cliente no existe en destino y no pudo crearse) - Cliente: {codcliente} | Retención ISLR Comprobante: {referencia_clean}")
+                            continue
+
+                    # El tipo de documento de retencion para ISLR es 'RET'
+                    doc_tipo_ret = 'RET'
+                    doc_numero = str(next_ret_num).zfill(10)
+                    next_ret_num += 1
+
+                    # Buscar el vendedor y sucursal del documento asociado (FAV, CRE, DEB)
+                    vendedor_asociado = "000001"
+                    sucursal_asociada = "000001"
+                    try:
+                        found_in_batch = False
+                        for h in headers_a_insertar:
+                            if h.get('DOC_TIPDOC') == rxc_tipdoc and h.get('DOC_NUMERO') == aplicadoa_clean:
+                                vendedor_asociado = h.get('DOC_CODVEN', '000001')
+                                sucursal_asociada = h.get('DOC_CODSUC', '000001')
+                                found_in_batch = True
+                                break
+                        
+                        if not found_in_batch:
+                            res_fac = conn_target.execute(
+                                text("SELECT DOC_CODVEN, DOC_CODSUC FROM dpdoccli WHERE DOC_TIPDOC = :tipdoc AND DOC_NUMERO = :fac_num"),
+                                {"tipdoc": rxc_tipdoc, "fac_num": aplicadoa_clean}
+                            ).first()
+                            if res_fac:
+                                vendedor_asociado = res_fac[0] or "000001"
+                                sucursal_asociada = res_fac[1] or "000001"
+                    except Exception as e:
+                        escribir_log(f"[WARNING] Error buscando documento asociado {aplicadoa_clean} ({rxc_tipdoc}) para la retención ISLR: {e}")
+
+                    # Armar el encabezado de dpdoccli para el documento RET
+                    head_dict = row.to_dict()
+                    for col in ['agencia', 'tipodoc', 'documento', 'codcliente']:
+                        head_dict.pop(col, None)
+
+                    head_dict['DOC_NUMERO'] = doc_numero
+                    head_dict['DOC_TIPDOC'] = doc_tipo_ret
+                    head_dict['DOC_CODVEN'] = vendedor_asociado
+                    head_dict['DOC_CODSUC'] = sucursal_asociada
+                    
+                    # Monto de la retención
+                    monto_ret = abs(float(row.get('totpagos') or row.get('totalfinal') or 0.0))
+                    head_dict['DOC_NETO'] = monto_ret
+                    head_dict['DOC_DCTO'] = 0.00
+                    head_dict['DOC_RECARG'] = 0.00
+                    head_dict['DOC_OTROS'] = 0.00
+                    head_dict['DOC_CENCOS'] = '00000001'
+                    head_dict['DOC_CODMON'] = 'Bs'
+                    head_dict['DOC_CONDIC'] = 'CREDITO'
+                    head_dict['DOC_PLAZO'] = 7
+                    head_dict['DOC_FCHVEN'] = row.get('DOC_FCHVEN') or row.get('DOC_FECHA')
+                    head_dict['DOC_HORA'] = row.get('DOC_HORA') or datetime.now().strftime("%H:%M:%S")
+                    head_dict['DOC_IMPOTR'] = 0.00
+                    
+                    factor_ref = asignar_factor_referencial(head_dict, row)
+                        
+                    head_dict['DOC_NUMMEM'] = 0
+                    head_dict['DOC_FAVORI'] = 0
+                    head_dict['DOC_ESTADO'] = 'PA'
+                    head_dict['DOC_TIPTRA'] = 'D'
+                    head_dict['DOC_RECNUM'] = ''
+                    head_dict['DOC_CXC'] = -1
+                    head_dict['DOC_NUMFIS'] = str(row.get('DOC_NUMFIS') or '').strip()
+                    head_dict['DOC_DESTIN'] = 'N'
+                    head_dict['DOC_CODTRA'] = '000001'
+                    head_dict['DOC_USUARI'] = '002'
+                    head_dict['DOC_DESCCO'] = ''
+                    head_dict['DOC_ACT'] = 1
+                    head_dict['DOC_SERFIS'] = 'A'
+                    head_dict['DOC_NUMPAG'] = 1
+                    head_dict['DOC_MODFIS'] = 'Libre'
+                    head_dict['DOC_FACAFE'] = aplicadoa_clean
+                    head_dict['DOC_FCHREC'] = '0000-00-00'
+                    head_dict['DOC_MTOCOM'] = 0.00
+                    head_dict['DOC_CBTNUM'] = '09000001'
+                    head_dict['DOC_ANUFIS'] = 0
+                    head_dict['DOC_NUMPER'] = ''
+                    head_dict['DOC_ZONANL'] = 'N'
+                    head_dict['DOC_DOCORG'] = 'R'
+                    head_dict['DOC_GIRNUM'] = ''
+                    head_dict['DOC_TIPAFE'] = ''
+                    head_dict['DOC_IMPRES'] = 0
+                    head_dict['DOC_INVMON'] = 0
+                    head_dict['DOC_CREREC'] = 0
+                    head_dict['DOC_NUMGTR'] = ''
+                    head_dict['DOC_BASNET'] = 0.00
+                    head_dict['DOC_PLAEXP'] = ''
+                    head_dict['DOC_EXPEXP'] = ''
+                    head_dict['DOC_MTOIVA'] = 0.00
+                    head_dict['DOC_SUCCLI'] = ''
+                    head_dict['DOC_NUMIMP'] = 0
+                    head_dict['DOC_ASODOC'] = ''
+                    head_dict['DOC_CODTER'] = '000000000000'
+                    head_dict['DOC_FILMAI'] = 0
+                    head_dict['DOC_MTOEXE'] = 0.00
+                    head_dict['DOC_TIPORG'] = ''
+                    head_dict['DOC_CODPER'] = ''
+                    head_dict['DOC_IVAREB'] = 0.00
+                    
+                    base_mto = float(row.get('totneto') or 0.0)
+                    head_dict['DOC_IVABAS'] = 0.00
+                    head_dict['DOC_BASITF'] = 0.00
+                    head_dict['DOC_DI'] = 0.00
+                    head_dict['DOC_MTOITF'] = 0.00
+                    head_dict['DOC_PORITF'] = 0.00
+                    
+                    if 'DOC_VALCA2' in dpdoccli_cols:
+                        head_dict['DOC_VALCA2'] = factor_ref
+                        if 'DOC_VALCAM' in dpdoccli_cols:
+                            head_dict['DOC_VALCAM'] = 1.0
                     else:
-                        factor_ref = 1.0000
+                        if 'DOC_VALCAM' in dpdoccli_cols:
+                            head_dict['DOC_VALCAM'] = factor_ref
 
-                if 'DOC_VALCA2' in dpdoccli_cols:
-                    head_dict['DOC_VALCA2'] = factor_ref
-                if 'DOC_VALCAM' in dpdoccli_cols:
-                    head_dict['DOC_VALCAM'] = factor_ref
-                    
-                head_dict['DOC_NUMMEM'] = 0
-                head_dict['DOC_FAVORI'] = 0
-                head_dict['DOC_ESTADO'] = 'AC'
-                head_dict['DOC_TIPTRA'] = 'D'
-                head_dict['DOC_RECNUM'] = ''
-                head_dict['DOC_CXC'] = -1
-                head_dict['DOC_NUMFIS'] = str(row.get('DOC_NUMFIS') or '').strip()
-                head_dict['DOC_DESTIN'] = 'N'
-                head_dict['DOC_CODTRA'] = '000001'
-                head_dict['DOC_USUARI'] = '001'
-                head_dict['DOC_DESCCO'] = ''
-                head_dict['DOC_ACT'] = 1
-                head_dict['DOC_SERFIS'] = 'A'
-                head_dict['DOC_NUMPAG'] = 1
-                head_dict['DOC_MODFIS'] = 'Libre'
-                head_dict['DOC_FACAFE'] = aplicadoa_clean
-                head_dict['DOC_FCHREC'] = '0000-00-00'
-                head_dict['DOC_MTOCOM'] = 0.00
-                head_dict['DOC_CBTNUM'] = '00000001'
-                head_dict['DOC_ANUFIS'] = 0
-                head_dict['DOC_NUMPER'] = ''
-                head_dict['DOC_ZONANL'] = 'N'
-                head_dict['DOC_DOCORG'] = 'R'
-                head_dict['DOC_GIRNUM'] = ''
-                head_dict['DOC_TIPAFE'] = ''
-                head_dict['DOC_IMPRES'] = 0
-                head_dict['DOC_INVMON'] = 0
-                head_dict['DOC_CREREC'] = 0
-                head_dict['DOC_NUMGTR'] = ''
-                head_dict['DOC_BASNET'] = 0.00
-                head_dict['DOC_PLAEXP'] = ''
-                head_dict['DOC_EXPEXP'] = ''
-                head_dict['DOC_MTOIVA'] = monto_ret
-                head_dict['DOC_SUCCLI'] = ''
-                head_dict['DOC_NUMIMP'] = 0
-                head_dict['DOC_ASODOC'] = ''
-                head_dict['DOC_CODTER'] = '000000000000'
-                head_dict['DOC_FILMAI'] = 0
-                head_dict['DOC_MTOEXE'] = 0.00
-                head_dict['DOC_TIPORG'] = ''
-                head_dict['DOC_CODPER'] = ''
-                head_dict['DOC_IVAREB'] = 0.00
-                
-                iva_bas = float(row.get('totneto') or 0.0)
-                head_dict['DOC_IVABAS'] = iva_bas
-                head_dict['DOC_BASITF'] = 0.00
-                head_dict['DOC_DI'] = 0.00
-                head_dict['DOC_MTOITF'] = 0.00
-                head_dict['DOC_PORITF'] = 0.00
+                    headers_a_insertar.append(head_dict)
 
-                headers_a_insertar.append(head_dict)
+                    # Armar el detalle para dpdoccliislr
+                    porc_ret = 0.00
+                    if base_mto > 0:
+                        porc_ret = round((monto_ret / base_mto) * 100, 2)
 
-                # Armar el detalle para dpdocclirti
-                porc_ret = 75.00
-                if iva_bas > 0:
-                    porc_ret = round((monto_ret / iva_bas) * 100, 2)
+                    codigoret_str = str(row.get('codigoret', '') or '').strip()
+                    codcon_str = codigoret_str.zfill(3)
+                    descri_str = retenc_map.get(codigoret_str, f"RETENCION ISLR {codigoret_str}")[:80]
 
-                ret_dict = {
-                    'RTI_NUMTRA': '',
-                    'RTI_TIPDOC': 'FAV',
-                    'RTI_NUMERO': aplicadoa_clean,
-                    'RTI_PORCEN': porc_ret,
-                    'RTI_CODSUC': sucursal_asociada,
-                    'RTI_DOCTIP': 'RTI',
-                    'RTI_DOCNUM': doc_numero,
-                    'RTI_FECHA': row.get('DOC_FECHA'),
-                    'RTI_CONTAB': '',
-                    'RTI_TIPTRA': 'D',
-                    'RTI_NUMCLI': referencia_clean,
-                    'RTI_FCHDEC': row.get('DOC_FECHA')
-                }
-                retenciones_a_insertar.append(ret_dict)
-                retenciones_existentes.add(aplicadoa_clean)
+                    islr_dict = {
+                        'RXC_TIPDOC': rxc_tipdoc,
+                        'RXC_NUMDOC': aplicadoa_clean,
+                        'RXC_MTOBAS': base_mto,
+                        'RXC_PORCEN': porc_ret,
+                        'RXC_MTOSUJ': base_mto,
+                        'RXC_MTODED': 0.00,
+                        'RXC_MTORET': monto_ret,
+                        'RXC_FECHA': row.get('DOC_FECHA'),
+                        'RXC_INTEGR': '',
+                        'RXC_CODCON': codcon_str,
+                        'RXC_CODSUC': sucursal_asociada,
+                        'RXC_DESCRI': descri_str,
+                        'RXC_DOCTIP': doc_tipo_ret,
+                        'RXC_DOCNUM': doc_numero,
+                        'RXC_TIPTRA': 'D',
+                        'RXC_CODEQI': codcon_str
+                    }
+                    retenciones_islr_a_insertar.append(islr_dict)
+                    retenciones_islr_existentes.add((rxc_tipdoc, aplicadoa_clean))
 
-                cant_aceptados += 1
-                escribir_log(f"ACEPTADO (RTI) - Comprobante: {referencia_clean} | Factura: {aplicadoa_clean} | Monto: {monto_ret} | Porcentaje: {porc_ret}%", mostrar_pantalla=False)
-                continue
+                    cant_aceptados += 1
+                    escribir_log(f"ACEPTADO ({doc_tipo_ret} ISLR) - Comprobante: {referencia_clean} | Factura: {aplicadoa_clean} | Monto: {monto_ret} | Porcentaje: {porc_ret}%", mostrar_pantalla=False)
+                    continue
             # --- FIN SECCIÓN RETENCIONES ---
 
             doc_key = (doc_codsuc.upper(), doc_tipdoc.upper(), doc_numero.upper())
@@ -1273,18 +1668,7 @@ def migrar_facturas(auto=False):
                 head_dict['DOC_OTROS'] = 0.00
                 head_dict['DOC_IMPOTR'] = 0.00
                 
-                factor_ref = float(row.get('DOC_VALCA2') or 1.0)
-                if factor_ref == 1.0 or factor_ref == 0.0:
-                    doc_date_str = pd.to_datetime(row.get('DOC_FECHA')).strftime('%Y-%m-%d') if pd.notna(row.get('DOC_FECHA')) else None
-                    if doc_date_str and doc_date_str in tasabcv_rates:
-                        factor_ref = tasabcv_rates[doc_date_str]
-                    else:
-                        factor_ref = 1.0000
-
-                if 'DOC_VALCA2' in dpdoccli_cols:
-                    head_dict['DOC_VALCA2'] = factor_ref
-                if 'DOC_VALCAM' in dpdoccli_cols:
-                    head_dict['DOC_VALCAM'] = factor_ref
+                factor_ref = asignar_factor_referencial(head_dict, row)
                     
                 head_dict['DOC_NUMMEM'] = 0
                 head_dict['DOC_FAVORI'] = 0
@@ -1313,17 +1697,111 @@ def migrar_facturas(auto=False):
                 mto_iva = float(head_dict.get('DOC_MTOIVA') or 0.0)
                 head_dict['DOC_IVABS'] = mto_iva
                 head_dict['DOC_IVABAS'] = mto_iva
-                head_dict['DOC_BASITF'] = 0.00
+                prc_igtf = float(row.get('prc_igtf_6687') or 0.0)
+                base_igtf = float(row.get('base_igtf_6687') or 0.0)
+                monto_igtf = float(row.get('monto_igtf_6687') or 0.0)
+                
+                divisor = factor_ref if factor_ref > 0 else 1.0
+                head_dict['DOC_PORITF'] = prc_igtf
+                head_dict['DOC_BASITF'] = base_igtf / divisor
+                head_dict['DOC_MTOITF'] = monto_igtf / divisor
                 
                 total_final = float(head_dict.get('DOC_NETO') or 0.0)
                 if factor_ref > 0:
                     head_dict['DOC_DI'] = total_final / factor_ref
                 else:
                     head_dict['DOC_DI'] = 0.00
-                head_dict['DOC_MTOITF'] = 0.00
-                head_dict['DOC_PORITF'] = 0.00
                 
                 headers_a_insertar.append(head_dict)
+                if monto_igtf > 0:
+                    igtf_record = {
+                        'DFI_CAJBCO': 0,
+                        'DFI_CODIGO': head_dict['DOC_CODIGO'],
+                        'DFI_CODMON': '$',
+                        'DFI_CODSUC': head_dict['DOC_CODSUC'],
+                        'DFI_DI': base_igtf / divisor,
+                        'DFI_ITEM': '001',
+                        'DFI_MONTO': base_igtf,
+                        'DFI_NUMERO': head_dict['DOC_NUMERO'],
+                        'DFI_TIPDOC': head_dict['DOC_TIPDOC'],
+                        'DFI_TIPO': 'EFED',
+                        'DFI_TIPTRA': 'D',
+                        'DFI_DOCORG': head_dict.get('DOC_DOCORG', 'V')
+                    }
+                    igtf_records_a_insertar.append(igtf_record)
+                    
+                    # Generar cabecera ITF adicional en dpdoccli
+                    itf_doc_numero = str(next_itf_num).zfill(10)
+                    next_itf_num += 1
+                    itf_header = {
+                        'DOC_TIPDOC': 'ITF',
+                        'DOC_CODIGO': head_dict['DOC_CODIGO'],
+                        'DOC_NUMERO': itf_doc_numero,
+                        'DOC_FECHA': head_dict['DOC_FECHA'],
+                        'DOC_CODVEN': head_dict['DOC_CODVEN'],
+                        'DOC_CODSUC': head_dict['DOC_CODSUC'],
+                        'DOC_NETO': monto_igtf,
+                        'DOC_DCTO': 0.00,
+                        'DOC_RECARG': 0.00,
+                        'DOC_OTROS': 0.00,
+                        'DOC_CENCOS': '00000001',
+                        'DOC_CODMON': 'Bs',
+                        'DOC_CONDIC': 'CONTADO',
+                        'DOC_PLAZO': 0,
+                        'DOC_FCHVEN': head_dict['DOC_FCHVEN'],
+                        'DOC_HORA': head_dict['DOC_HORA'],
+                        'DOC_IMPOTR': 0.00,
+                        'DOC_VALCAM': 1.0000,
+                        'DOC_NUMMEM': 0,
+                        'DOC_FAVORI': 0,
+                        'DOC_ESTADO': 'AC',
+                        'DOC_TIPTRA': 'D',
+                        'DOC_RECNUM': '',
+                        'DOC_CXC': 1,
+                        'DOC_NUMFIS': head_dict['DOC_NUMFIS'],
+                        'DOC_DESTIN': 'N',
+                        'DOC_CODTRA': '000001',
+                        'DOC_USUARI': '000',
+                        'DOC_DESCCO': '',
+                        'DOC_ACT': 1,
+                        'DOC_SERFIS': 'A',
+                        'DOC_NUMPAG': 1,
+                        'DOC_MODFIS': 'Libre',
+                        'DOC_FACAFE': head_dict['DOC_NUMERO'],
+                        'DOC_FCHREC': head_dict['DOC_FCHREC'],
+                        'DOC_MTOCOM': 0.00,
+                        'DOC_CBTNUM': '',
+                        'DOC_ANUFIS': 0,
+                        'DOC_NUMPER': '',
+                        'DOC_ZONANL': 'N',
+                        'DOC_DOCORG': 'D',
+                        'DOC_GIRNUM': '',
+                        'DOC_TIPAFE': head_dict['DOC_TIPDOC'],
+                        'DOC_IMPRES': 1,
+                        'DOC_INVMON': 0,
+                        'DOC_CREREC': 0,
+                        'DOC_NUMGTR': '',
+                        'DOC_BASNET': head_dict['DOC_BASNET'],
+                        'DOC_PLAEXP': '',
+                        'DOC_EXPEXP': '',
+                        'DOC_MTOIVA': head_dict['DOC_MTOIVA'],
+                        'DOC_SUCCLI': '',
+                        'DOC_NUMIMP': 0,
+                        'DOC_ASODOC': '',
+                        'DOC_CODTER': '000000000000',
+                        'DOC_FILMAI': 0,
+                        'DOC_MTOEXE': 0.00,
+                        'DOC_TIPORG': '',
+                        'DOC_CODPER': '',
+                        'DOC_IVAREB': 0.00,
+                        'DOC_IVABAS': head_dict['DOC_MTOIVA'],
+                        'DOC_BASITF': base_igtf / divisor,
+                        'DOC_DI': monto_igtf / divisor,
+                        'DOC_MTOITF': monto_igtf / divisor,
+                        'DOC_PORITF': prc_igtf,
+                        'DOC_VALCA2': factor_ref
+                    }
+                    headers_a_insertar.append(itf_header)
                 cant_aceptados += 1
                 escribir_log(f"ACEPTADO (N/D) - Doc: {doc_codsuc}-{doc_numero} | Cliente: {codcliente}", mostrar_pantalla=False)
                 continue
@@ -1480,18 +1958,7 @@ def migrar_facturas(auto=False):
                     head_dict['DOC_OTROS'] = 0.00
                     head_dict['DOC_IMPOTR'] = 0.00
                     
-                    factor_ref = float(row.get('DOC_VALCA2') or 1.0)
-                    if factor_ref == 1.0 or factor_ref == 0.0:
-                        doc_date_str = pd.to_datetime(row.get('DOC_FECHA')).strftime('%Y-%m-%d') if pd.notna(row.get('DOC_FECHA')) else None
-                        if doc_date_str and doc_date_str in tasabcv_rates:
-                            factor_ref = tasabcv_rates[doc_date_str]
-                        else:
-                            factor_ref = 1.0000
-
-                    if 'DOC_VALCA2' in dpdoccli_cols:
-                        head_dict['DOC_VALCA2'] = factor_ref
-                    if 'DOC_VALCAM' in dpdoccli_cols:
-                        head_dict['DOC_VALCAM'] = factor_ref
+                    factor_ref = asignar_factor_referencial(head_dict, row)
                         
                     head_dict['DOC_NUMMEM'] = 0
                     head_dict['DOC_FAVORI'] = 0
@@ -1521,7 +1988,14 @@ def migrar_facturas(auto=False):
                     mto_iva = float(head_dict.get('DOC_MTOIVA') or 0.0)
                     head_dict['DOC_IVABS'] = mto_iva
                     head_dict['DOC_IVABAS'] = mto_iva
-                    head_dict['DOC_BASITF'] = 0.00
+                    prc_igtf = float(row.get('prc_igtf_6687') or 0.0)
+                    base_igtf = float(row.get('base_igtf_6687') or 0.0)
+                    monto_igtf = float(row.get('monto_igtf_6687') or 0.0)
+                    
+                    divisor = factor_ref if factor_ref > 0 else 1.0
+                    head_dict['DOC_PORITF'] = prc_igtf
+                    head_dict['DOC_BASITF'] = base_igtf / divisor
+                    head_dict['DOC_MTOITF'] = monto_igtf / divisor
                     
                     # Calcular DOC_ESTADO: PA si total de la NC es igual al total de la FAC asociada, si no AC
                     total_nc = float(row.get('totalfinal') or 0.0)
@@ -1543,10 +2017,97 @@ def migrar_facturas(auto=False):
                         head_dict['DOC_DI'] = total_final / factor_ref
                     else:
                         head_dict['DOC_DI'] = 0.00
-                    head_dict['DOC_MTOITF'] = 0.00
-                    head_dict['DOC_PORITF'] = 0.00
                     
                     headers_a_insertar.append(head_dict)
+                    if monto_igtf > 0:
+                        igtf_record = {
+                            'DFI_CAJBCO': 0,
+                            'DFI_CODIGO': head_dict['DOC_CODIGO'],
+                            'DFI_CODMON': '$',
+                            'DFI_CODSUC': head_dict['DOC_CODSUC'],
+                            'DFI_DI': base_igtf / divisor,
+                            'DFI_ITEM': '001',
+                            'DFI_MONTO': base_igtf,
+                            'DFI_NUMERO': head_dict['DOC_NUMERO'],
+                            'DFI_TIPDOC': head_dict['DOC_TIPDOC'],
+                            'DFI_TIPO': 'EFED',
+                            'DFI_TIPTRA': 'D',
+                            'DFI_DOCORG': head_dict.get('DOC_DOCORG', 'V')
+                        }
+                        igtf_records_a_insertar.append(igtf_record)
+                        
+                        # Generar cabecera ITF adicional en dpdoccli
+                        itf_doc_numero = str(next_itf_num).zfill(10)
+                        next_itf_num += 1
+                        itf_header = {
+                            'DOC_TIPDOC': 'ITF',
+                            'DOC_CODIGO': head_dict['DOC_CODIGO'],
+                            'DOC_NUMERO': itf_doc_numero,
+                            'DOC_FECHA': head_dict['DOC_FECHA'],
+                            'DOC_CODVEN': head_dict['DOC_CODVEN'],
+                            'DOC_CODSUC': head_dict['DOC_CODSUC'],
+                            'DOC_NETO': monto_igtf,
+                            'DOC_DCTO': 0.00,
+                            'DOC_RECARG': 0.00,
+                            'DOC_OTROS': 0.00,
+                            'DOC_CENCOS': '00000001',
+                            'DOC_CODMON': 'Bs',
+                            'DOC_CONDIC': 'CONTADO',
+                            'DOC_PLAZO': 0,
+                            'DOC_FCHVEN': head_dict['DOC_FCHVEN'],
+                            'DOC_HORA': head_dict['DOC_HORA'],
+                            'DOC_IMPOTR': 0.00,
+                            'DOC_VALCAM': 1.0000,
+                            'DOC_NUMMEM': 0,
+                            'DOC_FAVORI': 0,
+                            'DOC_ESTADO': 'AC',
+                            'DOC_TIPTRA': 'D',
+                            'DOC_RECNUM': '',
+                            'DOC_CXC': 1,
+                            'DOC_NUMFIS': head_dict['DOC_NUMFIS'],
+                            'DOC_DESTIN': 'N',
+                            'DOC_CODTRA': '000001',
+                            'DOC_USUARI': '000',
+                            'DOC_DESCCO': '',
+                            'DOC_ACT': 1,
+                            'DOC_SERFIS': 'A',
+                            'DOC_NUMPAG': 1,
+                            'DOC_MODFIS': 'Libre',
+                            'DOC_FACAFE': head_dict['DOC_NUMERO'],
+                            'DOC_FCHREC': head_dict['DOC_FCHREC'],
+                            'DOC_MTOCOM': 0.00,
+                            'DOC_CBTNUM': '',
+                            'DOC_ANUFIS': 0,
+                            'DOC_NUMPER': '',
+                            'DOC_ZONANL': 'N',
+                            'DOC_DOCORG': 'D',
+                            'DOC_GIRNUM': '',
+                            'DOC_TIPAFE': head_dict['DOC_TIPDOC'],
+                            'DOC_IMPRES': 1,
+                            'DOC_INVMON': 0,
+                            'DOC_CREREC': 0,
+                            'DOC_NUMGTR': '',
+                            'DOC_BASNET': head_dict['DOC_BASNET'],
+                            'DOC_PLAEXP': '',
+                            'DOC_EXPEXP': '',
+                            'DOC_MTOIVA': head_dict['DOC_MTOIVA'],
+                            'DOC_SUCCLI': '',
+                            'DOC_NUMIMP': 0,
+                            'DOC_ASODOC': '',
+                            'DOC_CODTER': '000000000000',
+                            'DOC_FILMAI': 0,
+                            'DOC_MTOEXE': 0.00,
+                            'DOC_TIPORG': '',
+                            'DOC_CODPER': '',
+                            'DOC_IVAREB': 0.00,
+                            'DOC_IVABAS': head_dict['DOC_MTOIVA'],
+                            'DOC_BASITF': base_igtf / divisor,
+                            'DOC_DI': monto_igtf / divisor,
+                            'DOC_MTOITF': monto_igtf / divisor,
+                            'DOC_PORITF': prc_igtf,
+                            'DOC_VALCA2': factor_ref
+                        }
+                        headers_a_insertar.append(itf_header)
                     
                     for line in lineas_temp:
                         for col in ['agencia', 'tipodoc', 'documento', 'devol_doc']:
@@ -1604,18 +2165,7 @@ def migrar_facturas(auto=False):
                     head_dict['DOC_OTROS'] = 0.00
                     head_dict['DOC_IMPOTR'] = 0.00
                     
-                    factor_ref = float(row.get('DOC_VALCA2') or 1.0)
-                    if factor_ref == 1.0 or factor_ref == 0.0:
-                        doc_date_str = pd.to_datetime(row.get('DOC_FECHA')).strftime('%Y-%m-%d') if pd.notna(row.get('DOC_FECHA')) else None
-                        if doc_date_str and doc_date_str in tasabcv_rates:
-                            factor_ref = tasabcv_rates[doc_date_str]
-                        else:
-                            factor_ref = 1.0000
-
-                    if 'DOC_VALCA2' in dpdoccli_cols:
-                        head_dict['DOC_VALCA2'] = factor_ref
-                    if 'DOC_VALCAM' in dpdoccli_cols:
-                        head_dict['DOC_VALCAM'] = factor_ref
+                    factor_ref = asignar_factor_referencial(head_dict, row)
                         
                     head_dict['DOC_NUMMEM'] = 0
                     head_dict['DOC_FAVORI'] = 0
@@ -1645,7 +2195,14 @@ def migrar_facturas(auto=False):
                     mto_iva = float(head_dict.get('DOC_MTOIVA') or 0.0)
                     head_dict['DOC_IVABS'] = mto_iva
                     head_dict['DOC_IVABAS'] = mto_iva
-                    head_dict['DOC_BASITF'] = 0.00
+                    prc_igtf = float(row.get('prc_igtf_6687') or 0.0)
+                    base_igtf = float(row.get('base_igtf_6687') or 0.0)
+                    monto_igtf = float(row.get('monto_igtf_6687') or 0.0)
+                    
+                    divisor = factor_ref if factor_ref > 0 else 1.0
+                    head_dict['DOC_PORITF'] = prc_igtf
+                    head_dict['DOC_BASITF'] = base_igtf / divisor
+                    head_dict['DOC_MTOITF'] = monto_igtf / divisor
                     
                     # Calcular DOC_ESTADO: PA si total de la NC es igual al total de la FAC asociada, si no AC
                     total_nc = float(row.get('totalfinal') or 0.0)
@@ -1667,10 +2224,97 @@ def migrar_facturas(auto=False):
                         head_dict['DOC_DI'] = total_final / factor_ref
                     else:
                         head_dict['DOC_DI'] = 0.00
-                    head_dict['DOC_MTOITF'] = 0.00
-                    head_dict['DOC_PORITF'] = 0.00
                     
                     headers_a_insertar.append(head_dict)
+                    if monto_igtf > 0:
+                        igtf_record = {
+                            'DFI_CAJBCO': 0,
+                            'DFI_CODIGO': head_dict['DOC_CODIGO'],
+                            'DFI_CODMON': '$',
+                            'DFI_CODSUC': head_dict['DOC_CODSUC'],
+                            'DFI_DI': base_igtf / divisor,
+                            'DFI_ITEM': '001',
+                            'DFI_MONTO': base_igtf,
+                            'DFI_NUMERO': head_dict['DOC_NUMERO'],
+                            'DFI_TIPDOC': head_dict['DOC_TIPDOC'],
+                            'DFI_TIPO': 'EFED',
+                            'DFI_TIPTRA': 'D',
+                            'DFI_DOCORG': head_dict.get('DOC_DOCORG', 'V')
+                        }
+                        igtf_records_a_insertar.append(igtf_record)
+                        
+                        # Generar cabecera ITF adicional en dpdoccli
+                        itf_doc_numero = str(next_itf_num).zfill(10)
+                        next_itf_num += 1
+                        itf_header = {
+                            'DOC_TIPDOC': 'ITF',
+                            'DOC_CODIGO': head_dict['DOC_CODIGO'],
+                            'DOC_NUMERO': itf_doc_numero,
+                            'DOC_FECHA': head_dict['DOC_FECHA'],
+                            'DOC_CODVEN': head_dict['DOC_CODVEN'],
+                            'DOC_CODSUC': head_dict['DOC_CODSUC'],
+                            'DOC_NETO': monto_igtf,
+                            'DOC_DCTO': 0.00,
+                            'DOC_RECARG': 0.00,
+                            'DOC_OTROS': 0.00,
+                            'DOC_CENCOS': '00000001',
+                            'DOC_CODMON': 'Bs',
+                            'DOC_CONDIC': 'CONTADO',
+                            'DOC_PLAZO': 0,
+                            'DOC_FCHVEN': head_dict['DOC_FCHVEN'],
+                            'DOC_HORA': head_dict['DOC_HORA'],
+                            'DOC_IMPOTR': 0.00,
+                            'DOC_VALCAM': 1.0000,
+                            'DOC_NUMMEM': 0,
+                            'DOC_FAVORI': 0,
+                            'DOC_ESTADO': 'AC',
+                            'DOC_TIPTRA': 'D',
+                            'DOC_RECNUM': '',
+                            'DOC_CXC': 1,
+                            'DOC_NUMFIS': head_dict['DOC_NUMFIS'],
+                            'DOC_DESTIN': 'N',
+                            'DOC_CODTRA': '000001',
+                            'DOC_USUARI': '000',
+                            'DOC_DESCCO': '',
+                            'DOC_ACT': 1,
+                            'DOC_SERFIS': 'A',
+                            'DOC_NUMPAG': 1,
+                            'DOC_MODFIS': 'Libre',
+                            'DOC_FACAFE': head_dict['DOC_NUMERO'],
+                            'DOC_FCHREC': head_dict['DOC_FCHREC'],
+                            'DOC_MTOCOM': 0.00,
+                            'DOC_CBTNUM': '',
+                            'DOC_ANUFIS': 0,
+                            'DOC_NUMPER': '',
+                            'DOC_ZONANL': 'N',
+                            'DOC_DOCORG': 'D',
+                            'DOC_GIRNUM': '',
+                            'DOC_TIPAFE': head_dict['DOC_TIPDOC'],
+                            'DOC_IMPRES': 1,
+                            'DOC_INVMON': 0,
+                            'DOC_CREREC': 0,
+                            'DOC_NUMGTR': '',
+                            'DOC_BASNET': head_dict['DOC_BASNET'],
+                            'DOC_PLAEXP': '',
+                            'DOC_EXPEXP': '',
+                            'DOC_MTOIVA': head_dict['DOC_MTOIVA'],
+                            'DOC_SUCCLI': '',
+                            'DOC_NUMIMP': 0,
+                            'DOC_ASODOC': '',
+                            'DOC_CODTER': '000000000000',
+                            'DOC_FILMAI': 0,
+                            'DOC_MTOEXE': 0.00,
+                            'DOC_TIPORG': '',
+                            'DOC_CODPER': '',
+                            'DOC_IVAREB': 0.00,
+                            'DOC_IVABAS': head_dict['DOC_MTOIVA'],
+                            'DOC_BASITF': base_igtf / divisor,
+                            'DOC_DI': monto_igtf / divisor,
+                            'DOC_MTOITF': monto_igtf / divisor,
+                            'DOC_PORITF': prc_igtf,
+                            'DOC_VALCA2': factor_ref
+                        }
+                        headers_a_insertar.append(itf_header)
                     cant_aceptados += 1
                     escribir_log(f"ACEPTADO (N/C PPG) - Doc: {doc_codsuc}-{doc_numero} | Cliente: {codcliente} | Estado: {doc_estado}", mostrar_pantalla=False)
                     continue
@@ -1773,18 +2417,7 @@ def migrar_facturas(auto=False):
                 head_dict['DOC_OTROS'] = 0.00
                 head_dict['DOC_IMPOTR'] = 0.00
                 
-                factor_ref = float(row.get('DOC_VALCA2') or 1.0)
-                if factor_ref == 1.0 or factor_ref == 0.0:
-                    doc_date_str = pd.to_datetime(row.get('DOC_FECHA')).strftime('%Y-%m-%d') if pd.notna(row.get('DOC_FECHA')) else None
-                    if doc_date_str and doc_date_str in tasabcv_rates:
-                        factor_ref = tasabcv_rates[doc_date_str]
-                    else:
-                        factor_ref = 1.0000
-
-                if 'DOC_VALCA2' in dpdoccli_cols:
-                    head_dict['DOC_VALCA2'] = factor_ref
-                if 'DOC_VALCAM' in dpdoccli_cols:
-                    head_dict['DOC_VALCAM'] = factor_ref
+                factor_ref = asignar_factor_referencial(head_dict, row)
                     
                 head_dict['DOC_NUMMEM'] = 0
                 head_dict['DOC_FAVORI'] = 0
@@ -1814,21 +2447,115 @@ def migrar_facturas(auto=False):
                 mto_iva = float(head_dict.get('DOC_MTOIVA') or 0.0)
                 head_dict['DOC_IVABS'] = mto_iva
                 head_dict['DOC_IVABAS'] = mto_iva
-                head_dict['DOC_BASITF'] = 0.00
+                prc_igtf = float(row.get('prc_igtf_6687') or 0.0)
+                base_igtf = float(row.get('base_igtf_6687') or 0.0)
+                monto_igtf = float(row.get('monto_igtf_6687') or 0.0)
+                
+                divisor = factor_ref if factor_ref > 0 else 1.0
+                head_dict['DOC_PORITF'] = prc_igtf
+                head_dict['DOC_BASITF'] = base_igtf / divisor
+                head_dict['DOC_MTOITF'] = monto_igtf / divisor
                 
                 # Calcular DOC_DI = totalfinal / factorreferencial
                 total_final = float(head_dict.get('DOC_NETO') or 0.0)
-                factor_ref_orig = float(row.get('DOC_VALCA2') or 0.0)
+                factor_ref_orig = float(row.get('factorreferencial') or 0.0)
                 if factor_ref_orig > 0:
                     head_dict['DOC_DI'] = total_final / factor_ref_orig
                 elif factor_ref > 0:
                     head_dict['DOC_DI'] = total_final / factor_ref
                 else:
                     head_dict['DOC_DI'] = 0.00
-                head_dict['DOC_MTOITF'] = 0.00
-                head_dict['DOC_PORITF'] = 0.00
                 
                 headers_a_insertar.append(head_dict)
+                if monto_igtf > 0:
+                    igtf_record = {
+                        'DFI_CAJBCO': 0,
+                        'DFI_CODIGO': head_dict['DOC_CODIGO'],
+                        'DFI_CODMON': '$',
+                        'DFI_CODSUC': head_dict['DOC_CODSUC'],
+                        'DFI_DI': base_igtf / divisor,
+                        'DFI_ITEM': '001',
+                        'DFI_MONTO': base_igtf,
+                        'DFI_NUMERO': head_dict['DOC_NUMERO'],
+                        'DFI_TIPDOC': head_dict['DOC_TIPDOC'],
+                        'DFI_TIPO': 'EFED',
+                        'DFI_TIPTRA': 'D',
+                        'DFI_DOCORG': head_dict.get('DOC_DOCORG', 'V')
+                    }
+                    igtf_records_a_insertar.append(igtf_record)
+                    
+                    # Generar cabecera ITF adicional en dpdoccli
+                    itf_doc_numero = str(next_itf_num).zfill(10)
+                    next_itf_num += 1
+                    itf_header = {
+                        'DOC_TIPDOC': 'ITF',
+                        'DOC_CODIGO': head_dict['DOC_CODIGO'],
+                        'DOC_NUMERO': itf_doc_numero,
+                        'DOC_FECHA': head_dict['DOC_FECHA'],
+                        'DOC_CODVEN': head_dict['DOC_CODVEN'],
+                        'DOC_CODSUC': head_dict['DOC_CODSUC'],
+                        'DOC_NETO': monto_igtf,
+                        'DOC_DCTO': 0.00,
+                        'DOC_RECARG': 0.00,
+                        'DOC_OTROS': 0.00,
+                        'DOC_CENCOS': '00000001',
+                        'DOC_CODMON': 'Bs',
+                        'DOC_CONDIC': 'CONTADO',
+                        'DOC_PLAZO': 0,
+                        'DOC_FCHVEN': head_dict['DOC_FCHVEN'],
+                        'DOC_HORA': head_dict['DOC_HORA'],
+                        'DOC_IMPOTR': 0.00,
+                        'DOC_VALCAM': 1.0000,
+                        'DOC_NUMMEM': 0,
+                        'DOC_FAVORI': 0,
+                        'DOC_ESTADO': 'AC',
+                        'DOC_TIPTRA': 'D',
+                        'DOC_RECNUM': '',
+                        'DOC_CXC': 1,
+                        'DOC_NUMFIS': head_dict['DOC_NUMFIS'],
+                        'DOC_DESTIN': 'N',
+                        'DOC_CODTRA': '000001',
+                        'DOC_USUARI': '000',
+                        'DOC_DESCCO': '',
+                        'DOC_ACT': 1,
+                        'DOC_SERFIS': 'A',
+                        'DOC_NUMPAG': 1,
+                        'DOC_MODFIS': 'Libre',
+                        'DOC_FACAFE': head_dict['DOC_NUMERO'],
+                        'DOC_FCHREC': head_dict['DOC_FCHREC'],
+                        'DOC_MTOCOM': 0.00,
+                        'DOC_CBTNUM': '',
+                        'DOC_ANUFIS': 0,
+                        'DOC_NUMPER': '',
+                        'DOC_ZONANL': 'N',
+                        'DOC_DOCORG': 'D',
+                        'DOC_GIRNUM': '',
+                        'DOC_TIPAFE': head_dict['DOC_TIPDOC'],
+                        'DOC_IMPRES': 1,
+                        'DOC_INVMON': 0,
+                        'DOC_CREREC': 0,
+                        'DOC_NUMGTR': '',
+                        'DOC_BASNET': head_dict['DOC_BASNET'],
+                        'DOC_PLAEXP': '',
+                        'DOC_EXPEXP': '',
+                        'DOC_MTOIVA': head_dict['DOC_MTOIVA'],
+                        'DOC_SUCCLI': '',
+                        'DOC_NUMIMP': 0,
+                        'DOC_ASODOC': '',
+                        'DOC_CODTER': '000000000000',
+                        'DOC_FILMAI': 0,
+                        'DOC_MTOEXE': 0.00,
+                        'DOC_TIPORG': '',
+                        'DOC_CODPER': '',
+                        'DOC_IVAREB': 0.00,
+                        'DOC_IVABAS': head_dict['DOC_MTOIVA'],
+                        'DOC_BASITF': base_igtf / divisor,
+                        'DOC_DI': monto_igtf / divisor,
+                        'DOC_MTOITF': monto_igtf / divisor,
+                        'DOC_PORITF': prc_igtf,
+                        'DOC_VALCA2': factor_ref
+                    }
+                    headers_a_insertar.append(itf_header)
 
                 for line in lineas_temp:
                     for col in ['agencia', 'tipodoc', 'documento']:
@@ -1917,10 +2644,45 @@ def migrar_facturas(auto=False):
                 else:
                     escribir_log("[INFO] La tabla dpdocclirti no existe en el destino, omitiendo inserción de retenciones.")
 
+            if retenciones_islr_a_insertar:
+                real_dpdoccliislr, dpdoccliislr_col_types = obtener_columnas_y_tipos(target, 'dpdoccliislr')
+                if real_dpdoccliislr:
+                    dpdoccliislr_col_types = {k.upper(): v for k, v in dpdoccliislr_col_types.items()}
+                    
+                    retenciones_islr_filtradas = []
+                    for ret_item in retenciones_islr_a_insertar:
+                        ret_item_sanitized = sanitizar_valores_dict({k.upper(): v for k, v in ret_item.items()}, dpdoccliislr_col_types)
+                        retenciones_islr_filtradas.append(ret_item_sanitized)
+                        
+                    df_retenciones_islr_insert = pd.DataFrame(retenciones_islr_filtradas)
+                    
+                    # Convertir fechas de manera segura
+                    df_retenciones_islr_insert['RXC_FECHA'] = safe_date_conversion(df_retenciones_islr_insert['RXC_FECHA']).fillna(datetime.now().date())
+                    
+                    escribir_log(f"Insertando {len(df_retenciones_islr_insert)} registros de retenciones ISLR en dpdoccliislr...")
+                    with target.begin() as conn:
+                        df_retenciones_islr_insert.to_sql('dpdoccliislr', con=conn, if_exists='append', index=False, method='multi', chunksize=500)
+                else:
+                    escribir_log("[INFO] La tabla dpdoccliislr no existe en el destino, omitiendo inserción de retenciones ISLR.")
+
+            if igtf_records_a_insertar:
+                if real_dpdocfpitf:
+                    igtf_filtrados = []
+                    for igtf_item in igtf_records_a_insertar:
+                        igtf_item_sanitized = sanitizar_valores_dict({k.upper(): v for k, v in igtf_item.items()}, dpdocfpitf_col_types)
+                        igtf_filtrados.append(igtf_item_sanitized)
+                        
+                    df_igtf_insert = pd.DataFrame(igtf_filtrados)
+                    escribir_log(f"Insertando {len(df_igtf_insert)} registros de IGTF en dpdocfpitf...")
+                    with target.begin() as conn:
+                        df_igtf_insert.to_sql('dpdocfpitf', con=conn, if_exists='append', index=False, method='multi', chunksize=500)
+                else:
+                    escribir_log("[INFO] La tabla dpdocfpitf no existe en el destino, omitiendo inserción de registros de IGTF.")
+
             escribir_log("[OK] Migracion completada con exito en la base de datos.")
         else:
             escribir_log("No hay documentos válidos nuevos para migrar en este rango de fechas.")
-
+ 
         console.print("\n[bold green]=== RESUMEN MIGRACION ===[/]")
         console.print(f"Documentos procesados del origen: [bold]{len(df_header)}[/]")
         console.print(f"Documentos ya existentes (omitidos): {cant_omitidos_duplicados}")
@@ -1931,6 +2693,8 @@ def migrar_facturas(auto=False):
         console.print(f"Lineas de detalle insertadas (dpmovinv): [bold green]{len(detalles_a_insertar)}[/]")
         console.print(f"Lineas de cuenta (N/D o N/C Desc) insertadas (dpdocclicta): [bold green]{len(cuentas_a_insertar)}[/]")
         console.print(f"Retenciones de IVA insertadas (dpdocclirti): [bold green]{len(retenciones_a_insertar)}[/]")
+        console.print(f"Retenciones de ISLR insertadas (dpdoccliislr): [bold green]{len(retenciones_islr_a_insertar)}[/]")
+        console.print(f"Registros de IGTF insertados (dpdocfpitf): [bold green]{len(igtf_records_a_insertar)}[/]")
         
         console.print(f"Clientes creados: [bold]{len(clientes_creados)}[/]")
         if clientes_creados:
